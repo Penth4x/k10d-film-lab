@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>K10D Film Lab — Darkroom</title>
 <style>
   :root {
@@ -56,7 +56,7 @@
 
   .scope-panel { padding: 8px; background: #1d1d1d; border-bottom: 1px solid var(--border); flex-shrink: 0; }
   .scope-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; }
-  .scope-box { position: relative; background: #131313; border: 1px solid #2e2e2e; height: 92px; cursor: ew-resize; user-select: none; }
+  .scope-box { position: relative; background: #131313; border: 1px solid #2e2e2e; height: 92px; cursor: ew-resize; user-select: none; touch-action: none; }
   #histCanvas { width: 100%; height: 100%; display: block; }
   .hist-zone-hint {
     position: absolute; top: 3px; left: 5px; font-family: var(--mono); font-size: 9.5px;
@@ -115,7 +115,7 @@
   .viewport { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; padding: 14px; overflow: hidden; }
   .canvas-frame {
     position: relative; display: inline-block; border: 1px solid #2b2b2b;
-    max-width: 100%; max-height: 100%; cursor: ew-resize; user-select: none; background: #0d0d0d;
+    max-width: 100%; max-height: 100%; cursor: ew-resize; user-select: none; touch-action: none; background: #0d0d0d;
   }
   #viewCanvas { display: block; max-width: 100%; max-height: calc(100vh - 96px); object-fit: contain; }
   .wipe-line { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,0.72); pointer-events: none; }
@@ -227,7 +227,7 @@
   .dct-caption { font-size: 10px; color: var(--text-dim); line-height: 1.4; }
 
   .filmic-graph-wrap { background: #151515; border: 1px solid #333; border-radius: 2px; padding: 4px; position: relative; }
-  #filmicCanvas { width: 100%; height: 122px; display: block; cursor: ew-resize; user-select: none; }
+  #filmicCanvas { width: 100%; height: 122px; display: block; cursor: ew-resize; user-select: none; touch-action: none; }
   .filmic-legend { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 9.5px; color: var(--text-dim); margin-top: 3px; padding: 0 2px; gap: 4px; }
   .filmic-legend .leg-lat { color: #d4943a; }
   .filmic-legend .leg-hn  { color: #67b0d6; }
@@ -363,14 +363,131 @@
   }
   .k10d-chip:hover { color: #f0c47a; border-color: var(--accent); background: #332d24; }
 
-  @media (max-width: 760px) {
-    html, body { height: auto; overflow: auto; }
-    header { height: auto; flex-wrap: wrap; padding: 6px 8px; gap: 6px; }
-    .hdr-actions { flex-wrap: wrap; }
-    .workspace { display: flex; flex-direction: column; }
-    aside.left, aside.right { border: none; border-bottom: 1px solid var(--border); max-height: none; }
-    .preset-list { max-height: 200px; }
-    #viewCanvas { max-height: 55vh; }
+  .mob-nav { display: none; }
+  .mob-only-row { display: none; }
+  .lbl-short { display: none; }
+
+  @media (max-width: 820px), (max-width: 960px) and (max-height: 520px) {
+    html, body { height: 100dvh; overflow: hidden; }
+    body { display: flex; flex-direction: column; }
+    header {
+      height: 44px; padding: 0 8px; gap: 6px; flex-wrap: nowrap;
+      padding-top: env(safe-area-inset-top);
+    }
+    .hdr-sep, .hdr-meta, #btnResetAll { display: none; }
+    .logo { font-size: 13px; }
+    .logo span { display: none; }
+    .lbl-full { display: none; }
+    .lbl-short { display: inline; }
+    .hdr-actions { gap: 5px; }
+    .hdr-actions .dt-btn, .hdr-actions .dt-file { min-height: 32px; padding: 4px 9px; font-size: 12px; }
+
+    .workspace {
+      flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+    }
+    /* Photo stays pinned at the top while editing styles/sliders/export below */
+    main { order: 1; flex: 0 0 38dvh; min-height: 175px; max-height: 44dvh; border-bottom: 1px solid var(--border); }
+    .viewport { padding: 6px; }
+    #viewCanvas { max-height: 100%; }
+    .bottom-bar { height: 32px; padding: 0 8px; }
+    .bottom-info { font-size: 11px; gap: 6px; }
+    .mini-toggle { padding: 4px 9px; font-size: 11px; }
+    .wipe-knob { width: 28px; height: 28px; left: -14px; margin-top: -14px; font-size: 11px; }
+
+    aside.left, aside.right {
+      order: 2; flex: 1; min-height: 0; border: none; overflow: hidden; display: none;
+    }
+    body[data-mob-tab="styles"] aside.left,
+    body[data-mob-tab="scope"] aside.left,
+    body[data-mob-tab="export"] aside.left { display: flex; }
+    body[data-mob-tab="edit"] aside.right { display: flex; }
+
+    body[data-mob-tab="styles"] aside.left .scope-panel,
+    body[data-mob-tab="styles"] aside.left .export-section { display: none; }
+    body[data-mob-tab="scope"] aside.left .styles-section,
+    body[data-mob-tab="scope"] aside.left .export-section { display: none; }
+    body[data-mob-tab="export"] aside.left .scope-panel,
+    body[data-mob-tab="export"] aside.left .styles-section { display: none; }
+
+    body[data-mob-tab="scope"] .scope-panel { flex: 1; display: flex; flex-direction: column; padding: 12px; gap: 8px; overflow-y: auto; }
+    body[data-mob-tab="scope"] .scope-box { height: 150px; }
+    body[data-mob-tab="export"] .export-section { flex: 1; overflow-y: auto; }
+    .mob-only-row { display: flex; }
+
+    /* Thumb-friendly touch targets across all darkroom controls */
+    .dock-hdr { height: 34px; padding: 0 12px; font-size: 12.5px; }
+    .styles-controls { padding: 8px 10px; }
+    .dt-search { font-size: 16px; padding: 7px 9px; margin-bottom: 8px; }
+    .cat-bar { gap: 4px; }
+    .cat-btn { padding: 7px 0; font-size: 12px; }
+    .preset-list { padding: 6px 8px; gap: 3px; }
+    .preset-row { padding: 10px 10px; }
+    .preset-name { font-size: 13.5px; }
+    .preset-right { font-size: 11px; }
+
+    .mod-tabs { padding: 5px 8px; gap: 4px; }
+    .mod-tab { padding: 8px 0; font-size: 12px; }
+    .mod-stack { padding: 8px; gap: 7px; }
+    .dt-mod-hdr { height: 40px; padding: 0 10px; }
+    .mod-name { font-size: 13px; }
+    .pwr-btn { width: 24px; height: 24px; font-size: 13px; }
+    .icon-btn { width: 28px; height: 28px; font-size: 14px; }
+    .dt-mod-body { padding: 10px; gap: 10px; }
+    .bauhaus { height: 36px; padding: 0 10px; }
+    .bauhaus-lbl { font-size: 13px; }
+    .bauhaus-val { font-size: 12px; }
+    .dt-field { grid-template-columns: 104px 1fr; font-size: 13px; }
+    .dt-field select, .dt-field input[type=text] { font-size: 16px; padding: 7px 9px; }
+    .dt-check { font-size: 13px; gap: 9px; }
+    .dt-check input { width: 18px; height: 18px; }
+    .dt-check input:checked::after { left: 5px; top: 1px; width: 5px; height: 10px; }
+    .export-body { padding: 12px; gap: 10px; }
+    .export-target { font-size: 12px; padding: 7px 9px; }
+    .export-btns { gap: 8px; }
+    .export-btns .dt-btn { min-height: 40px; font-size: 13px; }
+
+    /* Bottom thumb navigation bar */
+    .mob-nav {
+      display: grid; grid-template-columns: repeat(4, 1fr); flex-shrink: 0;
+      background: #1a1a1a; border-top: 1px solid #303030;
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+    .mob-nav-btn {
+      background: none; border: none; border-top: 2px solid transparent; color: var(--text-dim);
+      padding: 11px 4px; font-size: 12.5px; font-weight: 500; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; gap: 5px;
+    }
+    .mob-nav-btn.active { color: #f5d093; border-top-color: var(--accent); background: #23201c; font-weight: 600; }
+
+    /* Full-screen touch-friendly K10D USB Camera drawer */
+    .k10d-backdrop { padding: 0; }
+    .k10d-dialog { width: 100vw; height: 100dvh; max-height: 100dvh; border: none; border-radius: 0; }
+    .k10d-dlg-hdr { height: 48px; padding: 0 10px; padding-top: env(safe-area-inset-top); }
+    .k10d-dlg-title { font-size: 13.5px; }
+    .k10d-tab { padding: 10px 0; font-size: 13px; }
+    .k10d-pane { padding: 10px; gap: 8px; }
+    .k10d-bar input[type=text] { font-size: 16px; padding: 8px 10px; }
+    .k10d-bar .dt-btn, .k10d-dlg-actions .dt-btn, .k10d-sel-actions .dt-btn { min-height: 36px; padding: 6px 11px; font-size: 13px; }
+    .k10d-files { max-height: none; min-height: 0; flex: 1; padding: 8px; }
+    .k10d-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .k10d-card-meta { padding: 6px 7px; font-size: 11px; }
+    .k10d-sel-bar {
+      padding: 10px; padding-bottom: calc(10px + env(safe-area-inset-bottom));
+      flex-direction: column; align-items: stretch; gap: 8px;
+    }
+    .k10d-sel-info { font-size: 12px; }
+    .k10d-sel-actions { display: grid; grid-template-columns: 1fr 1.5fr; gap: 8px; }
+    .k10d-sel-actions .dt-btn { justify-content: center; }
+    .k10d-console-log { max-height: none; min-height: 0; flex: 1; font-size: 12.5px; }
+    .k10d-chip { padding: 6px 10px; font-size: 12px; }
+  }
+
+  /* Landscape phone: side-by-side photo left + tabbed controls right */
+  @media (max-width: 960px) and (max-height: 520px) {
+    .workspace { flex-direction: row; }
+    main { flex: 1 1 54%; max-height: none; min-height: 0; border-bottom: none; border-right: 1px solid var(--border); }
+    aside.left, aside.right { flex: 1 1 46%; }
+    .mob-nav-btn { padding: 7px 4px; font-size: 12px; }
   }
 
   ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -379,7 +496,7 @@
   ::-webkit-scrollbar-thumb:hover { background: #4f4f4f; }
 </style>
 </head>
-<body>
+<body data-mob-tab="styles">
 <header>
   <div class="hdr-left">
     <div class="logo">K10D FILM LAB <span>darkroom</span></div>
@@ -388,9 +505,9 @@
   </div>
   <div class="hdr-actions">
     <button class="dt-btn" id="btnK10dLink" title="Connect real Pentax K10D over USB (WebSerial / WebUSB)"><span class="k10d-dot" id="k10dDot"></span><span id="k10dBtnLbl">connect K10D</span></button>
-    <label class="dt-file">open .DNG / .PEF / .raw<input type="file" id="dngInput" accept=".dng,.DNG,.pef,.PEF,.raw,.RAW" /></label>
+    <label class="dt-file"><span class="lbl-full">open .DNG / .PEF / .raw</span><span class="lbl-short">open</span><input type="file" id="dngInput" accept=".dng,.DNG,.pef,.PEF,.raw,.RAW" /></label>
     <button class="dt-btn" id="btnResetAll" title="Reset all modules to stock baseline">reset all</button>
-    <button class="dt-btn" id="btnSavePng">save PNG</button>
+    <button class="dt-btn" id="btnSavePng"><span class="lbl-full">save PNG</span><span class="lbl-short">save</span></button>
   </div>
 </header>
 
@@ -407,7 +524,7 @@
       </div>
     </div>
 
-    <div class="dock-section grow">
+    <div class="dock-section grow styles-section">
       <div class="dock-hdr">
         <span>film styles</span>
         <span class="sub-count" id="styleCount">55 styles</span>
@@ -425,7 +542,7 @@
       <div class="preset-list" id="presetList"></div>
     </div>
 
-    <div class="dock-section">
+    <div class="dock-section export-section">
       <div class="dock-hdr">
         <span>export to camera SD</span>
         <span class="sub-count" id="exportModeTag">HW K10F v3</span>
@@ -437,6 +554,9 @@
           <button class="dt-btn" id="btnExportLua">export .LUA</button>
           <button class="dt-btn" id="btnSendK10" title="Upload .K10 straight to connected K10D SD card + !reload">send .K10 → K10D</button>
           <button class="dt-btn" id="btnSendLua" title="Upload .LUA straight to connected K10D SD card + !reload">send .LUA → K10D</button>
+        </div>
+        <div class="mob-only-row">
+          <button class="dt-btn" id="btnMobResetAll" style="width:100%;justify-content:center;min-height:38px">reset all modules</button>
         </div>
         <div class="k10d-send-status" id="k10dSendStatus"></div>
         <div class="foot-credit">
@@ -614,6 +734,13 @@
     </div>
   </aside>
 </div>
+
+<nav class="mob-nav" id="mobNav" aria-label="Darkroom panels">
+  <button class="mob-nav-btn active" data-mob="styles">styles</button>
+  <button class="mob-nav-btn" data-mob="edit">edit</button>
+  <button class="mob-nav-btn" data-mob="scope">scope</button>
+  <button class="mob-nav-btn" data-mob="export">export</button>
+</nav>
 
 <!-- K10D USB Camera Link Modal (WebSerial + WebUSB) -->
 <div class="k10d-backdrop" id="k10dModal" role="dialog" aria-modal="true" aria-label="Pentax K10D USB Camera Link">

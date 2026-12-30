@@ -939,8 +939,11 @@
     const cv = $("viewCanvas");
     const vp = cv && cv.closest(".viewport");
     if (!cv || !vp || !imgW || !imgH) return;
-    const vw = Math.max(160, vp.clientWidth - 28);
-    const vh = Math.max(120, vp.clientHeight - 28);
+    const cs = getComputedStyle(vp);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) + 2;
+    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) + 2;
+    const vw = Math.max(120, vp.clientWidth - padX);
+    const vh = Math.max(96, vp.clientHeight - padY);
     const scale = Math.min(vw / imgW, vh / imgH);
     cv.style.width  = Math.max(1, Math.round(imgW * scale)) + "px";
     cv.style.height = Math.max(1, Math.round(imgH * scale)) + "px";
@@ -2892,6 +2895,7 @@
       updateHistHint(z); drawHistogram();
     });
     box.addEventListener("pointerup", () => { hDrag = null; box.classList.remove("dragging"); });
+    box.addEventListener("pointercancel", () => { hDrag = null; box.classList.remove("dragging"); });
     box.addEventListener("pointerleave", () => { if (!hDrag) { histHoverZone = null; drawHistogram(); } });
     box.addEventListener("dblclick", (e) => {
       const z = getHistZone(e);
@@ -2929,6 +2933,7 @@
       fc.setPointerCapture(e.pointerId); redrawF();
     });
     fc.addEventListener("pointerup", () => { fDrag = null; });
+    fc.addEventListener("pointercancel", () => { fDrag = null; });
     fc.addEventListener("pointerleave", () => { if (!fDrag) { filmicHoverZone = null; redrawF(); } });
     fc.addEventListener("dblclick", () => { $("btnFilmicAuto").click(); });
   }
@@ -3125,7 +3130,29 @@
     stage.addEventListener("pointerdown", (e) => { draggingWipe = true; stage.setPointerCapture(e.pointerId); updateWipe(e); });
     stage.addEventListener("pointermove", (e) => { if (draggingWipe) updateWipe(e); });
     stage.addEventListener("pointerup",   () => { draggingWipe = false; });
+    stage.addEventListener("pointercancel", () => { draggingWipe = false; });
     window.addEventListener("resize", fitCanvasToViewport);
+
+    // Mobile bottom-dock tab bar (hidden on desktop >820px)
+    const mobNav = $("mobNav");
+    if (mobNav) {
+      mobNav.addEventListener("click", (e) => {
+        const b = e.target.closest(".mob-nav-btn");
+        if (!b || !b.dataset.mob) return;
+        document.body.dataset.mobTab = b.dataset.mob;
+        mobNav.querySelectorAll(".mob-nav-btn").forEach((x) => x.classList.toggle("active", x === b));
+        requestAnimationFrame(() => {
+          fitCanvasToViewport();
+          if (b.dataset.mob === "scope") drawHistogram();
+          if (b.dataset.mob === "edit") {
+            const fp = computeFilmicParams();
+            drawFilmicGraph(fp, fp.hnStart);
+          }
+        });
+      });
+    }
+    const mobReset = $("btnMobResetAll");
+    if (mobReset) mobReset.onclick = () => $("btnResetAll").click();
 
     applyPreset(db.presets[0]);
   }
