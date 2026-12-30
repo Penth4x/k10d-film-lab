@@ -43,8 +43,11 @@
   let imgName = "IMGP1072.DNG (Daylily)";
   let fullRawState = null;
   let zoom11 = false;
+  let hiResActive = false;
+  let hiResTimer = null;
   let baseWbR = 380, baseWbB = 424;
   let baseRgbaCache = null;
+  const baseCacheMap = new Map();
   let activeRgbaCache = null;
 
   let nextUid = 1;
@@ -878,16 +881,32 @@
     return new Uint8ClampedArray(new Uint8Array(wasm.memory.buffer, wasm.prime_get_rgba_buf(), imgW * imgH * 4));
   }
 
+  function baseCacheKey() {
+    return `${imgW}x${imgH}:${zoom11 ? 1 : 0}:${$("slExp").value}:${$("slWbR").value}:${$("slWbB").value}`;
+  }
+
   function runStockBaseline() {
     const { bytes } = compileK10Recipe(true);
     baseRgbaCache = execK10Bytes(bytes);
+    if (baseCacheMap.size >= 4) baseCacheMap.clear();
+    baseCacheMap.set(baseCacheKey(), baseRgbaCache);
   }
 
   /* ---- Master Single-Source-of-Truth Pipeline Execution (Compiles .K10 -> Runs .K10!) ---- */
-  function renderPipeline(rebuildBase = false) {
+  function renderPipeline(rebuildBase = false, isRefine = false) {
     if (!wasm || !db) return;
-    if (rebuildBase || !baseRgbaCache || baseRgbaCache.length !== imgW * imgH * 4) {
+    if (hiResTimer) { clearTimeout(hiResTimer); hiResTimer = null; }
+    if (rebuildBase) baseCacheMap.clear();
+
+    if (!isRefine && !zoom11 && fullRawState && fullRawState.w > 1100) {
+      if (hiResActive || imgW > 1100) stageRawIntoWasm(false);
+    }
+
+    const bKey = baseCacheKey();
+    if (rebuildBase || !baseCacheMap.has(bKey)) {
       runStockBaseline();
+    } else {
+      baseRgbaCache = baseCacheMap.get(bKey);
     }
 
     const t0 = performance.now();
@@ -905,6 +924,15 @@
     drawFilmicGraph(fpNow, fpNow.hnStart);
     const activeFilms = pipeInstances.filter((x) => x.type === "film" && x.on);
     updateStatus(dt, compiled, activeFilms);
+
+    if (!isRefine && !zoom11 && fullRawState && fullRawState.w > 1100) {
+      hiResTimer = setTimeout(() => {
+        hiResTimer = null;
+        if (zoom11 || !fullRawState || fullRawState.w <= 1100) return;
+        stageRawIntoWasm(true);
+        renderPipeline(false, true);
+      }, 180);
+    }
   }
 
   function fitCanvasToViewport() {
@@ -1386,12 +1414,13 @@
   }
 
   /* ---- Full-Frame DNG/.raw Loader ---- */
-  function loadFullRawIntoWasm() {
+  function stageRawIntoWasm(hiRes = false) {
     if (!fullRawState) return;
-    const { u16, w: fw, h: fh, name, isSample } = fullRawState;
+    const { u16, w: fw, h: fh, name } = fullRawState;
     const dst = new Uint16Array(wasm.memory.buffer, wasm.prime_get_raw_buf(), fw * fh);
     if (zoom11) {
-      if (isSample || fw <= 1100) {
+      hiResActive = false;
+      if (fw <= 1100) {
         imgW = Math.max(64, (fw >> 1) & ~1);
         imgH = Math.max(64, (fh >> 1) & ~1);
         const cx = ((fw - imgW) >> 1) & ~1, cy = ((fh - imgH) >> 1) & ~1;
@@ -1400,21 +1429,23 @@
         imgName = `${name} (2× crop)`;
         $("btnZoom11").textContent = "2×"; $("btnZoom11").classList.add("active");
       } else {
-        imgW = Math.min(fw & ~1, 1024); imgH = Math.min(fh & ~1, 768);
+        imgW = Math.min(fw & ~1, 1024); imgH = Math.min(fh & ~1, 684);
         const cx = ((fw - imgW) >> 1) & ~1, cy = ((fh - imgH) >> 1) & ~1;
         for (let y = 0; y < imgH; y++) dst.set(u16.subarray((cy + y) * fw + cx, (cy + y) * fw + cx + imgW), y * imgW);
         imgXPar = 0; imgYPar = 0;
         imgName = `${name} (1:1)`;
         $("btnZoom11").textContent = "1:1"; $("btnZoom11").classList.add("active");
       }
-    } else if (isSample || fw <= 1100) {
+      return;
+    }
+
+    const maxW = hiRes ? 2000 : 1000;
+    const step = fw <= maxW ? 1 : Math.ceil(fw / maxW);
+    hiResActive = hiRes && (fw > 1100);
+    if (step <= 1) {
       imgW = fw & ~1; imgH = fh & ~1;
       for (let y = 0; y < imgH; y++) dst.set(u16.subarray(y * fw, y * fw + imgW), y * imgW);
-      imgXPar = 0; imgYPar = 0;
-      imgName = `${name} (full frame)`;
-      $("btnZoom11").textContent = "fit"; $("btnZoom11").classList.remove("active");
     } else {
-      const step = Math.max(2, Math.ceil(fw / 1000));
       const qw = Math.floor((fw >> 1) / step), qh = Math.floor((fh >> 1) / step);
       imgW = qw * 2; imgH = qh * 2;
       const invN = 1.0 / (step * step);
@@ -1434,10 +1465,16 @@
           dst[dy1 + qx * 2] = Math.round(sGb * invN); dst[dy1 + qx * 2 + 1] = Math.round(sB * invN);
         }
       }
-      imgXPar = 0; imgYPar = 0;
-      imgName = `${name} (full frame)`;
-      $("btnZoom11").textContent = "fit"; $("btnZoom11").classList.remove("active");
     }
+    imgXPar = 0; imgYPar = 0;
+    imgName = `${name} (full frame)`;
+    $("btnZoom11").textContent = "fit"; $("btnZoom11").classList.remove("active");
+  }
+
+  function loadFullRawIntoWasm() {
+    if (!fullRawState) return;
+    if (hiResTimer) { clearTimeout(hiResTimer); hiResTimer = null; }
+    stageRawIntoWasm(false);
     renderPipeline(true);
   }
 
@@ -1725,6 +1762,34 @@
     return out;
   }
 
+  async function decodeSampleRaw(sampleBuf, fallbackW, fallbackH) {
+    /* Lossless same-color horizontal DPCM + split-byte zlib ("K10D" + u16 BE w + u16 BE h) */
+    if (sampleBuf.length > 8 && sampleBuf[0] === 0x4b && sampleBuf[1] === 0x31 &&
+        sampleBuf[2] === 0x30 && sampleBuf[3] === 0x44) {
+      const dv = new DataView(sampleBuf.buffer, sampleBuf.byteOffset, sampleBuf.byteLength);
+      const w = dv.getUint16(4, false), h = dv.getUint16(6, false);
+      const ds = new DecompressionStream("deflate");
+      const rawBytes = new Uint8Array(await new Response(new Blob([sampleBuf.subarray(8)]).stream().pipeThrough(ds)).arrayBuffer());
+      const n = w * h;
+      const u16 = new Uint16Array(n);
+      for (let y = 0; y < h; y++) {
+        const ro = y * w;
+        for (let x = 0; x < w; x++) {
+          const i = ro + x;
+          const zz = rawBytes[i] | (rawBytes[n + i] << 8);
+          const diff = (zz >>> 1) ^ -(zz & 1);
+          u16[i] = x < 2 ? diff : (u16[i - 2] + diff);
+        }
+      }
+      return { u16, w, h };
+    }
+    const tmpOff = wasm.prime_get_rgba_buf();
+    new Uint8Array(wasm.memory.buffer, tmpOff, sampleBuf.length).set(sampleBuf);
+    wasm.prime_unpack_bayer12_be(tmpOff, fallbackW, fallbackH, 0, 0, fallbackW, fallbackH, (fallbackW * 3) >> 1);
+    const u16 = new Uint16Array(new Uint16Array(wasm.memory.buffer, wasm.prime_get_raw_buf(), fallbackW * fallbackH));
+    return { u16, w: fallbackW, h: fallbackH };
+  }
+
   async function init() {
     let wasmBytes, sampleBuf;
     if (window.__K10_INLINE__) {
@@ -1746,14 +1811,11 @@
     wasm.prime_reset_defaults();
 
     const sr = db.sample_raw;
-    imgW = sr.width; imgH = sr.height;
-    const tmpOff = wasm.prime_get_rgba_buf();
-    new Uint8Array(wasm.memory.buffer, tmpOff, sampleBuf.length).set(sampleBuf);
-    wasm.prime_unpack_bayer12_be(tmpOff, imgW, imgH, 0, 0, imgW, imgH, (imgW * 3) >> 1);
-    const sampleU16 = new Uint16Array(new Uint16Array(wasm.memory.buffer, wasm.prime_get_raw_buf(), imgW * imgH));
-    fullRawState = { u16: sampleU16, w: imgW, h: imgH, name: sr.name || "sample_k10d_raw.bin", isSample: true };
+    const decSample = await decodeSampleRaw(sampleBuf, sr.width, sr.height);
+    fullRawState = { u16: decSample.u16, w: decSample.w, h: decSample.h, name: sr.name || "sample_k10d_raw.bin", isSample: true };
     imgName = fullRawState.name;
     zoom11 = false;
+    stageRawIntoWasm(false);
     baseWbR = sr.wb_r; baseWbB = sr.wb_b;
     $("slWbR").value = sr.wb_r; $("slWbB").value = sr.wb_b;
 
