@@ -675,10 +675,10 @@
       b2yDv.setUint16(bo, m2Src[k] & 0x01ff, false); bo += 2;
     }
 
-    // 12-Sector MCAS (0x40100560..6DF, silicon Body #1+#2 verified): skin-protected vibrance!
+    // 12-Sector MCAS (0x40100560..6DF, silicon Body #1+#2 verified): film hue-twist + skin-protected vibrance!
     // Sectors 3-5 cover red/orange/yellow skin tones (0 deg = +Cb blue, 90 deg = +Cr red, 120-150 deg = orange/skin)
     const sectorWeights = [1.0, 1.0, 0.9, 0.55, 0.35, 0.40, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0];
-    const baseMcas = b2ySrc.mcas_q10 || ((!burstUsesKan4 && burstPreset) ? burstPreset.mcas_q10 : null);
+    const baseMcas = (!isBaseline && burstPreset && burstPreset.mcas_q10) || b2ySrc.mcas_q10 || null;
     let mcasActive = !isBaseline && (Boolean(baseMcas) || cbInsts.some((x) => (x.p.vib || 0) !== 0));
     for (let s = 0; s < 12; s++) {
       let M = baseMcas ? baseMcas[s].map((v) => v / 1024.0) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
@@ -715,7 +715,7 @@
 
     // 2. Build ordered post-B2Y op list (100% real K10D hardware + firmware kernels)
     const ops = [];
-    const trace = ["B2Y"];
+    const trace = [mcasActive ? "B2Y+MCAS12" : "B2Y"];
     if (cbInsts.length) trace.push(`CB-RGB×${cbInsts.length}`);
     if (filmicOn) {
       trace.push("Filmic-1D(0xC000+B000)");

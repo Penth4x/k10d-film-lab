@@ -237,3 +237,55 @@ for (const sharedGamma of [true, false]) {
 
   console.log(`PASS (${sharedGamma ? "shared C000" : "per-ch D/E/F000"}): 100% byte-identical WASM == Native (${wasmOut.length} bytes, SHA-256 ${shaWasm})`);
 }
+
+// Silicon hardware safety gate on web/presets_t3mujinpack.json:
+// 1. Every RESCON 4x4 row satisfies |s| <= 504 (prevents 18-bit signed wraparound on Body #2 silicon)
+// 2. Every 12-sector MCAS matrix matches silicon row auto-normalization (diag = 1024 - off1 - off2, & 0x3ffc)
+const presetsPath = path.resolve(path.dirname(wasmPath), "presets_t3mujinpack.json");
+if (fs.existsSync(presetsPath)) {
+  const db = JSON.parse(fs.readFileSync(presetsPath, "utf8"));
+  let maxAcc = 0, nKan = 0, nMcas = 0;
+  for (const pr of db.presets || []) {
+    if (Array.isArray(pr.kan4_mats_q8)) {
+      nKan++;
+      for (let ps = 0; ps < pr.kan4_mats_q8.length; ps++) {
+        const ms = pr.kan4_mats_q8[ps];
+        for (let r = 0; r < 4; r++) {
+          let pos = 0, neg = 0;
+          for (let c = 0; c < 4; c++) {
+            const v = ms[r * 4 + c];
+            if (v > 0) pos += v * 255; else neg += v * 255;
+          }
+          const hi = (pos + 128) >> 8, lo = (neg + 128) >> 8;
+          const peak = Math.max(Math.abs(lo), Math.abs(hi));
+          if (peak > maxAcc) maxAcc = peak;
+          if (peak > 504) {
+            console.error(`FAIL: ${pr.id} pass ${ps} row ${r} exceeds 18-bit RESCON bound: lo=${lo} hi=${hi}`);
+            process.exit(1);
+          }
+        }
+      }
+    }
+    if (Array.isArray(pr.mcas_q10)) {
+      nMcas++;
+      if (pr.mcas_q10.length !== 12) {
+        console.error(`FAIL: ${pr.id} mcas_q10 must have 12 sectors`);
+        process.exit(1);
+      }
+      for (let s = 0; s < 12; s++) {
+        const r = pr.mcas_q10[s];
+        for (const oi of [1, 2, 3, 5, 6, 7]) {
+          if ((r[oi] & 3) !== 0) {
+            console.error(`FAIL: ${pr.id} mcas sector ${s} idx ${oi}=${r[oi]} not multiple of 4 (& 0x3ffc)`);
+            process.exit(1);
+          }
+        }
+        if (r[0] !== 1024 - r[1] - r[2] || r[4] !== 1024 - r[3] - r[5] || r[8] !== 1024 - r[6] - r[7]) {
+          console.error(`FAIL: ${pr.id} mcas sector ${s} violates silicon row-normalization`);
+          process.exit(1);
+        }
+      }
+    }
+  }
+  console.log(`PASS (presets silicon gate): ${nKan} KAN stocks (max RESCON acc=${maxAcc} <= 504), ${nMcas} silicon-normalized 12-sector MCAS stocks`);
+}
