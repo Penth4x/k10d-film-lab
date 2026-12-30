@@ -6,6 +6,7 @@ Every image-processing kernel in Film Lab compiles directly from the exact C sou
 
 - **Hardware ISP kernels** (`third_party/qemu`, branch `frn-publish`): B2Y 5×5 Bayer demosaic + 6-tap chroma decimation + `0x4010B000`/`0x4010C000` tone LUTs, Dual-RESCON 4:4:4 4-channel matrix+LUT / resize / 3×3 convolution (running 55 film simulations via Kolmogorov-Arnold Networks), and the `0x400A` 8×8 2D-DCT spectral engine.
 - **On-camera software FX kernels** (`third_party/k10d-firmware-c`, branch `custom/lvgl-lua-poc`): `custom/k10d_fx_kernels.c` — organic silver-halide film grain, smooth radial vignette, Dark Channel Prior haze removal, 90s Quartz Date Back LED imprinter, and anamorphic desqueeze.
+- **Direct USB Camera Link (WebSerial + WebUSB)**: connects directly to a Pentax K10D running PentH4X custom firmware (`0x0A17:0x006E`, CDC-ACM) using **WebSerial** on desktop Chromium / Firefox 151+ or **WebUSB** on Android Chromium (via USB-C OTG/hub + Pentax I-USB7/UC-E6 cable) to browse and pull `.DNG`/`.PEF` shots with a live progress bar, push `.K10`/`.LUA` recipes straight to `C:\RECIPES\` + `!reload`, and run an interactive Lua 5.4 / `!diag` console.
 
 ## Build
 

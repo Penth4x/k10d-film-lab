@@ -67,6 +67,7 @@ xcheck: $(BUILD_DIR)/prime_xcheck_native $(BUILD_DIR)/prime_xcheck.wasm
 
 test: xcheck wasm $(BUILD_DIR)/test_parity
 	node tests/test_wasm_vs_native.mjs $(BUILD_DIR)/test_parity web/prime_isp.wasm
+	node tests/test_k10d_link.mjs
 
 bundle: wasm
 	python3 tools/build_standalone.py
