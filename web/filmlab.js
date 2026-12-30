@@ -191,7 +191,14 @@
     const lut = new Uint8Array(4096);
     const hn  = new Uint8Array(4096);
     const log2 = Math.log2;
-    const hnStart = fp.hnStart;
+    /* Strictly monotonic C1-smooth Reinhard 0x4010B000 scalar RGB highlight shoulder
+     * matching on-camera k10d_lab_build_b000_lut (128 = 1.0x unity, <= 128 = rolloff):
+     *   desat 0% -> exact unity (128); 53% -> knee=2600 (-0.65 EV); 100% -> knee=1585 (-1.37 EV). */
+    const knee = fp.desat > 0.001 ? Math.max(1536, Math.round(3760 - fp.desat * 2175)) : 4096;
+    const H = Math.max(1, 4095 - knee);
+    const hnStart = fp.desat > 0.001
+      ? Math.max(0.0, Math.min(1.0, (log2((knee / 4095.0) / fp.grey) - fp.blackEv) / fp.dr))
+      : 1.0;
     for (let i = 0; i < 4096; i++) {
       if (i === 0) { lut[0] = 0; hn[0] = 128; continue; }
       const x = i / 4095.0;
@@ -199,14 +206,15 @@
       const t = Math.max(0, Math.min(1, (ev - fp.blackEv) / fp.dr));
       const y = evalFilmicSrgb(t, fp);
       lut[i] = Math.max(0, Math.min(255, Math.round(y * 255)));
-      if (fp.desat > 0.001 && t > hnStart) {
-        const u = Math.min(1, (t - hnStart) / Math.max(1 - hnStart, 0.05));
-        hn[i] = Math.min(255, Math.round(128 + 127 * fp.desat * (u * u * (3 - 2 * u))));
+      if (fp.desat > 0.001 && i > knee) {
+        const d = i - knee;
+        const yOut = knee + (H * d) / (d + H);
+        hn[i] = Math.max(1, Math.min(128, Math.round(128.0 * yOut / i)));
       } else {
         hn[i] = 128;
       }
     }
-    return { lut, hn, fp, hnStart };
+    return { lut, hn, fp, hnStart, knee };
   }
 
   function drawFilmicGraph(fp, hnStart) {
@@ -304,16 +312,21 @@
     ctx.beginPath(); ctx.moveTo(pad, pad + ih); ctx.lineTo(pad + iw, pad); ctx.stroke();
 
     if (filmicPower && fp.desat > 0.01) {
+      const knee = Math.max(1536, Math.round(3760 - fp.desat * 2175));
+      const H = Math.max(1, 4095 - knee);
       ctx.strokeStyle = "rgba(103,176,214,0.85)";
       ctx.lineWidth = 1.25;
       ctx.setLineDash([2, 2]);
       ctx.beginPath();
       for (let px = 0; px <= iw; px += 2) {
         const t = px / iw;
+        const ev = fp.blackEv + t * fp.dr;
+        const yLin = fp.grey * Math.pow(2, ev) * 4095.0;
         let keep = 1.0;
-        if (t > hnStart) {
-          const u = Math.min(1, (t - hnStart) / Math.max(1 - hnStart, 0.05));
-          keep = 1.0 - fp.desat * (u * u * (3 - 2 * u));
+        if (yLin > knee) {
+          const d = yLin - knee;
+          const yOut = knee + (H * d) / (d + H);
+          keep = Math.max(0.05, Math.min(1.0, yOut / yLin));
         }
         const y = pad + (1 - keep) * ih;
         if (px === 0) ctx.moveTo(pad + px, y); else ctx.lineTo(pad + px, y);
