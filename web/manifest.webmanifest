@@ -1,0 +1,10 @@
+{
+  "name": "K10D Film Lab",
+  "short_name": "K10D Lab",
+  "description": "Pentax K10D Milbeaut M-4 WASM Darkroom & USB Camera Companion",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#141414",
+  "theme_color": "#1c1c1c"
+}

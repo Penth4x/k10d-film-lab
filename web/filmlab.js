@@ -3133,24 +3133,17 @@
     stage.addEventListener("pointercancel", () => { draggingWipe = false; });
     window.addEventListener("resize", fitCanvasToViewport);
 
-    // Mobile bottom-dock tab bar (hidden on desktop >820px)
-    const mobNav = $("mobNav");
-    if (mobNav) {
-      mobNav.addEventListener("click", (e) => {
-        const b = e.target.closest(".mob-nav-btn");
-        if (!b || !b.dataset.mob) return;
-        document.body.dataset.mobTab = b.dataset.mob;
-        mobNav.querySelectorAll(".mob-nav-btn").forEach((x) => x.classList.toggle("active", x === b));
-        requestAnimationFrame(() => {
-          fitCanvasToViewport();
-          if (b.dataset.mob === "scope") drawHistogram();
-          if (b.dataset.mob === "edit") {
-            const fp = computeFilmicParams();
-            drawFilmicGraph(fp, fp.hnStart);
-          }
-        });
+    // Mobile bottom-dock tab bar hook (switching handled inline in index.html so it works immediately)
+    window.__k10OnMobTab = (tab) => {
+      requestAnimationFrame(() => {
+        fitCanvasToViewport();
+        if (tab === "scope") drawHistogram();
+        if (tab === "edit") {
+          const fp = computeFilmicParams();
+          drawFilmicGraph(fp, fp.hnStart);
+        }
       });
-    }
+    };
     const mobReset = $("btnMobResetAll");
     if (mobReset) mobReset.onclick = () => $("btnResetAll").click();
 

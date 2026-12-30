@@ -3,6 +3,9 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#1c1c1c" />
+<meta name="mobile-web-app-capable" content="yes" />
+<link rel="manifest" href="manifest.webmanifest" />
 <title>K10D Film Lab — Darkroom</title>
 <style>
   :root {
@@ -482,12 +485,22 @@
     .k10d-chip { padding: 6px 10px; font-size: 12px; }
   }
 
-  /* Landscape phone: side-by-side photo left + tabbed controls right */
+  /* Landscape phone: side-by-side photo left + tabbed controls right, ultra-compact chrome */
   @media (max-width: 960px) and (max-height: 520px) {
+    header { height: 34px; padding: 0 6px; }
+    .hdr-actions .dt-btn, .hdr-actions .dt-file { min-height: 26px; padding: 2px 8px; font-size: 11.5px; }
     .workspace { flex-direction: row; }
-    main { flex: 1 1 54%; max-height: none; min-height: 0; border-bottom: none; border-right: 1px solid var(--border); }
-    aside.left, aside.right { flex: 1 1 46%; }
-    .mob-nav-btn { padding: 7px 4px; font-size: 12px; }
+    main { flex: 1 1 56%; max-height: none; min-height: 0; border-bottom: none; border-right: 1px solid var(--border); }
+    .bottom-bar { height: 26px; padding: 0 6px; }
+    .mini-toggle { padding: 2px 7px; font-size: 10.5px; }
+    aside.left, aside.right { flex: 1 1 44%; }
+    .dock-hdr { height: 26px; font-size: 11.5px; }
+    .styles-controls { padding: 5px 8px; }
+    .dt-search { padding: 4px 7px; margin-bottom: 5px; }
+    .cat-btn { padding: 4px 0; font-size: 11px; }
+    .preset-row { padding: 6px 8px; }
+    .preset-name { font-size: 12.5px; }
+    .mob-nav-btn { padding: 6px 4px; font-size: 11.5px; }
   }
 
   ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -508,6 +521,7 @@
     <label class="dt-file"><span class="lbl-full">open .DNG / .PEF / .raw</span><span class="lbl-short">open</span><input type="file" id="dngInput" accept=".dng,.DNG,.pef,.PEF,.raw,.RAW" /></label>
     <button class="dt-btn" id="btnResetAll" title="Reset all modules to stock baseline">reset all</button>
     <button class="dt-btn" id="btnSavePng"><span class="lbl-full">save PNG</span><span class="lbl-short">save</span></button>
+    <button class="dt-btn" id="btnFullscreen" title="Toggle fullscreen (hides browser bar on mobile)" onclick="__k10ToggleFs()" style="padding:3px 7px">⛶</button>
   </div>
 </header>
 
@@ -736,11 +750,35 @@
 </div>
 
 <nav class="mob-nav" id="mobNav" aria-label="Darkroom panels">
-  <button class="mob-nav-btn active" data-mob="styles">styles</button>
-  <button class="mob-nav-btn" data-mob="edit">edit</button>
-  <button class="mob-nav-btn" data-mob="scope">scope</button>
-  <button class="mob-nav-btn" data-mob="export">export</button>
+  <button type="button" class="mob-nav-btn active" data-mob="styles" onclick="__k10MobTab('styles',this)">styles</button>
+  <button type="button" class="mob-nav-btn" data-mob="edit" onclick="__k10MobTab('edit',this)">edit</button>
+  <button type="button" class="mob-nav-btn" data-mob="scope" onclick="__k10MobTab('scope',this)">scope</button>
+  <button type="button" class="mob-nav-btn" data-mob="export" onclick="__k10MobTab('export',this)">export</button>
 </nav>
+<script>
+function __k10MobTab(tab, btn) {
+  document.body.dataset.mobTab = tab;
+  var nav = document.getElementById("mobNav");
+  if (nav) nav.querySelectorAll(".mob-nav-btn").forEach(function(b) { b.classList.toggle("active", b === btn || b.dataset.mob === tab); });
+  if (window.__k10OnMobTab) window.__k10OnMobTab(tab);
+}
+function __k10ToggleFs() {
+  var el = document.documentElement;
+  var btn = document.getElementById("btnFullscreen");
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen || function(){}).call(document);
+  } else {
+    var fn = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (fn) Promise.resolve(fn.call(el)).catch(function(){});
+  }
+  if (btn) setTimeout(function() { btn.classList.toggle("active", !!(document.fullscreenElement || document.webkitFullscreenElement)); }, 150);
+}
+document.addEventListener("fullscreenchange", function() {
+  var btn = document.getElementById("btnFullscreen");
+  if (btn) btn.classList.toggle("active", !!document.fullscreenElement);
+  window.dispatchEvent(new Event("resize"));
+});
+</script>
 
 <!-- K10D USB Camera Link Modal (WebSerial + WebUSB) -->
 <div class="k10d-backdrop" id="k10dModal" role="dialog" aria-modal="true" aria-label="Pentax K10D USB Camera Link">
@@ -806,6 +844,6 @@
   </div>
 </div>
 
-<script src="filmlab.js"></script>
+<script src="filmlab.js?v=mob2"></script>
 </body>
 </html>

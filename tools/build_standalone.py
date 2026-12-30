@@ -8,6 +8,7 @@ directly so double-clicking filmlab.html works offline with zero server.
 import base64
 import json
 import os
+import re
 import sys
 import zipfile
 
@@ -38,18 +39,18 @@ def main() -> int:
         f"{js}\n"
         "</script>"
     )
-    needle = '<script src="filmlab.js"></script>'
-    if needle not in html:
-        print(f"error: could not find {needle} in web/index.html", file=sys.stderr)
+    m = re.search(r'<script src="filmlab\.js(?:\?[^"]*)?"></script>', html)
+    if not m:
+        print("error: could not find filmlab.js script tag in web/index.html", file=sys.stderr)
         return 1
-    standalone = html.replace(needle, inline_script, 1)
+    standalone = html[:m.start()] + inline_script + html[m.end():]
 
     out_html = os.path.join(DIST, "filmlab.html")
     with open(out_html, "w", encoding="utf-8") as f:
         f.write(standalone)
 
     out_zip = os.path.join(DIST, "k10d-film-lab-web.zip")
-    web_files = ["index.html", "filmlab.js", "prime_isp.wasm", "presets_t3mujinpack.json", "sample_k10d_raw.bin"]
+    web_files = ["index.html", "filmlab.js", "prime_isp.wasm", "presets_t3mujinpack.json", "sample_k10d_raw.bin", "manifest.webmanifest"]
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for fn in web_files:
             zf.write(os.path.join(WEB, fn), arcname=os.path.join("k10d-film-lab", fn))
