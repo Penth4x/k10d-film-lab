@@ -316,7 +316,15 @@
     background: #202020; border: 1px solid #323232; border-radius: 2px; overflow: hidden;
     cursor: pointer; display: flex; flex-direction: column; transition: border-color .12s, background .12s;
   }
-  .k10d-card:hover { border-color: var(--accent); background: #282622; }
+  .k10d-card:hover { border-color: #666; background: #272727; }
+  .k10d-card.selected { border-color: var(--accent); background: #2f2a22; box-shadow: 0 0 0 1px var(--accent); }
+  .k10d-sel-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 6px 8px; background: #1c1c1c; border: 1px solid #333; border-radius: 2px;
+  }
+  .k10d-sel-info { font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .k10d-sel-info strong { color: var(--text); font-weight: 600; }
+  .k10d-sel-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
   .k10d-thumb-box {
     position: relative; width: 100%; aspect-ratio: 3 / 2; background: #131313;
     display: flex; align-items: center; justify-content: center; overflow: hidden;
@@ -643,6 +651,13 @@
       </div>
       <div class="k10d-files" id="k10dFileList">
         <div class="k10d-file-empty">Connect a Pentax K10D running PentH4X custom firmware (USB 0x0A17:0x006E) to browse and pull RAW shots straight into Film Lab.</div>
+      </div>
+      <div class="k10d-sel-bar" id="k10dSelBar">
+        <div class="k10d-sel-info" id="k10dSelInfo">Tap a shot to select it</div>
+        <div class="k10d-sel-actions">
+          <button class="dt-btn" id="btnK10dDownloadSel" disabled>save file</button>
+          <button class="dt-btn primary" id="btnK10dOpenSel" disabled>open in Film Lab</button>
+        </div>
       </div>
     </div>
     <div class="k10d-pane" id="k10dPaneConsole">

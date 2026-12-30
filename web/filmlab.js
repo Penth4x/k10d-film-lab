@@ -2142,12 +2142,14 @@
     const btnConn = $("btnK10dConnect"), btnDisc = $("btnK10dDisconnect");
     const dirIn = $("k10dDirInput"), fileList = $("k10dFileList"), btnRawOnly = $("btnK10dRawOnly");
     const btnGenThumbs = $("btnK10dGenThumbs");
+    const selInfo = $("k10dSelInfo"), btnOpenSel = $("btnK10dOpenSel"), btnDlSel = $("btnK10dDownloadSel");
     const progWrap = $("k10dProgWrap"), progLbl = $("k10dProgLbl"), progStats = $("k10dProgStats"), progFill = $("k10dProgFill");
     const conLog = $("k10dConsoleLog"), conIn = $("k10dConsoleIn");
     const sendStatus = $("k10dSendStatus");
 
     let rawOnly = true;
     let lastDirEntries = [];
+    let selectedFile = null; // { fullPath, name, size, card }
     let cachedThmSet = new Set(); // uppercase filenames in C:\PENTH4X\THM (e.g. "IMGP8813.JPG")
     const thumbUrlCache = new Map(); // fullPath -> objectURL
     let thumbGen = 0; // bump to abort any in-flight thumbnail loop immediately
@@ -2289,8 +2291,26 @@
       return `${n} B`;
     }
 
+    function setSelection(sel) {
+      if (selectedFile && selectedFile.card) selectedFile.card.classList.remove("selected");
+      selectedFile = sel || null;
+      if (selectedFile && selectedFile.card) selectedFile.card.classList.add("selected");
+      if (selectedFile) {
+        const ln = selectedFile.name.toLowerCase();
+        const canOpen = ln.endsWith(".dng") || ln.endsWith(".pef") || ln.endsWith(".raw") || ln.endsWith(".k10");
+        selInfo.innerHTML = `<strong>${selectedFile.name}</strong> · ${formatBytes(selectedFile.size)}`;
+        btnOpenSel.disabled = !canOpen;
+        btnDlSel.disabled = false;
+      } else {
+        selInfo.textContent = k10dLink.connected ? "Tap a shot to select it (double-click to open)" : "Not connected";
+        btnOpenSel.disabled = true;
+        btnDlSel.disabled = true;
+      }
+    }
+
     function renderFileList(generateMissing = false) {
       cancelThumbWork();
+      setSelection(null);
       const myGen = thumbGen;
       fileList.innerHTML = "";
       if (!k10dLink.connected) {
@@ -2396,7 +2416,11 @@
 
         card.appendChild(tbox);
         card.appendChild(meta);
-        card.onclick = () => pullAndOpen(fullPath, it.name);
+        card.onclick = () => setSelection({ fullPath, name: it.name, size: it.size, card });
+        card.ondblclick = () => {
+          setSelection({ fullPath, name: it.name, size: it.size, card });
+          pullAndOpen(fullPath, it.name, false);
+        };
         grid.appendChild(card);
 
         if (thumbUrlCache.has(fullPath)) {
@@ -2438,16 +2462,16 @@
       }
     }
 
-    async function pullAndOpen(sdPath, fileName) {
+    async function pullAndOpen(sdPath, fileName, saveOnly = false) {
       cancelThumbWork();
       const ln = fileName.toLowerCase();
-      if (!ln.endsWith(".dng") && !ln.endsWith(".pef") && !ln.endsWith(".raw") && !ln.endsWith(".k10")) {
-        showNotice(`Film Lab opens .DNG, .PEF, .RAW, or .K10 files (selected ${fileName}).`, false);
+      if (!saveOnly && !ln.endsWith(".dng") && !ln.endsWith(".pef") && !ln.endsWith(".raw") && !ln.endsWith(".k10")) {
+        showNotice(`Film Lab opens .DNG, .PEF, .RAW, or .K10 files (use "save file" to download ${fileName}).`, false);
         return;
       }
       showNotice("");
       progWrap.classList.add("show");
-      progLbl.textContent = `Pulling ${fileName}...`;
+      progLbl.textContent = `${saveOnly ? "Downloading" : "Pulling"} ${fileName}...`;
       progStats.textContent = "0%";
       progFill.style.width = "0%";
       syncConnUI(true);
@@ -2457,11 +2481,16 @@
           progFill.style.width = `${pct.toFixed(1)}%`;
           progStats.textContent = `${formatBytes(got)} / ${formatBytes(total)} · ${(kbps / 1024).toFixed(2)} MB/s`;
         });
-        progLbl.textContent = `Loaded ${fileName}`;
-        const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-        if (ln.endsWith(".k10")) runExternalK10(buf, fileName);
-        else loadDngOrRaw(buf, fileName);
-        modal.classList.remove("open");
+        if (saveOnly) {
+          progLbl.textContent = `Saved ${fileName}`;
+          downloadBlob(new Blob([bytes], { type: "application/octet-stream" }), fileName);
+        } else {
+          progLbl.textContent = `Loaded ${fileName}`;
+          const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          if (ln.endsWith(".k10")) runExternalK10(buf, fileName);
+          else loadDngOrRaw(buf, fileName);
+          modal.classList.remove("open");
+        }
       } catch (e) {
         showNotice(`!pull ${sdPath} failed: ${e.message}`, true);
       } finally {
@@ -2561,6 +2590,8 @@
     btnDisc.onclick = async () => { cancelThumbWork(); revokeThumbCache(); await k10dLink.disconnect(); syncConnUI(false); renderFileList(false); };
     $("btnK10dRefresh").onclick = refreshDir;
     btnGenThumbs.onclick = () => renderFileList(true);
+    btnOpenSel.onclick = () => { if (selectedFile) pullAndOpen(selectedFile.fullPath, selectedFile.name, false); };
+    btnDlSel.onclick = () => { if (selectedFile) pullAndOpen(selectedFile.fullPath, selectedFile.name, true); };
     dirIn.addEventListener("keydown", (e) => { if (e.key === "Enter") refreshDir(); });
     btnRawOnly.onclick = () => { rawOnly = !rawOnly; btnRawOnly.classList.toggle("active", rawOnly); renderFileList(false); };
 
