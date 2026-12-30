@@ -50,7 +50,10 @@ def main() -> int:
         f.write(standalone)
 
     out_zip = os.path.join(DIST, "k10d-film-lab-web.zip")
-    web_files = ["index.html", "filmlab.js", "prime_isp.wasm", "presets_t3mujinpack.json", "sample_k10d_raw.bin", "manifest.webmanifest"]
+    web_files = [
+        "index.html", "filmlab.js", "prime_isp.wasm", "presets_t3mujinpack.json",
+        "sample_k10d_raw.bin", "manifest.webmanifest", "sw.js", "icon-192.png", "icon-512.png",
+    ]
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for fn in web_files:
             zf.write(os.path.join(WEB, fn), arcname=os.path.join("k10d-film-lab", fn))

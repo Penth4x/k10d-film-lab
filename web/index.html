@@ -6,6 +6,7 @@
 <meta name="theme-color" content="#1c1c1c" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="manifest.webmanifest" />
+<link rel="icon" type="image/png" href="icon-192.png" />
 <title>K10D Film Lab — Darkroom</title>
 <style>
   :root {
@@ -374,8 +375,9 @@
     html, body { height: 100dvh; overflow: hidden; }
     body { display: flex; flex-direction: column; }
     header {
-      height: 44px; padding: 0 8px; gap: 6px; flex-wrap: nowrap;
-      padding-top: env(safe-area-inset-top);
+      height: auto; min-height: calc(44px + env(safe-area-inset-top));
+      padding: calc(5px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 5px calc(8px + env(safe-area-inset-left));
+      gap: 6px; flex-wrap: nowrap;
     }
     .hdr-sep, .hdr-meta, #btnResetAll { display: none; }
     .logo { font-size: 13px; }
@@ -465,7 +467,10 @@
     /* Full-screen touch-friendly K10D USB Camera drawer */
     .k10d-backdrop { padding: 0; }
     .k10d-dialog { width: 100vw; height: 100dvh; max-height: 100dvh; border: none; border-radius: 0; }
-    .k10d-dlg-hdr { height: 48px; padding: 0 10px; padding-top: env(safe-area-inset-top); }
+    .k10d-dlg-hdr {
+      height: auto; min-height: calc(48px + env(safe-area-inset-top));
+      padding: calc(6px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 6px calc(10px + env(safe-area-inset-left));
+    }
     .k10d-dlg-title { font-size: 13.5px; }
     .k10d-tab { padding: 10px 0; font-size: 13px; }
     .k10d-pane { padding: 10px; gap: 8px; }
@@ -487,9 +492,16 @@
 
   /* Landscape phone: side-by-side photo left + tabbed controls right, ultra-compact chrome */
   @media (max-width: 960px) and (max-height: 520px) {
-    header { height: 34px; padding: 0 6px; }
+    header {
+      height: auto; min-height: calc(34px + env(safe-area-inset-top));
+      padding: calc(3px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 3px calc(8px + env(safe-area-inset-left));
+    }
     .hdr-actions .dt-btn, .hdr-actions .dt-file { min-height: 26px; padding: 2px 8px; font-size: 11.5px; }
-    .workspace { flex-direction: row; }
+    .workspace {
+      flex-direction: row;
+      padding-left: env(safe-area-inset-left);
+      padding-right: env(safe-area-inset-right);
+    }
     main { flex: 1 1 56%; max-height: none; min-height: 0; border-bottom: none; border-right: 1px solid var(--border); }
     .bottom-bar { height: 26px; padding: 0 6px; }
     .mini-toggle { padding: 2px 7px; font-size: 10.5px; }
@@ -569,8 +581,9 @@
           <button class="dt-btn" id="btnSendK10" title="Upload .K10 straight to connected K10D SD card + !reload">send .K10 → K10D</button>
           <button class="dt-btn" id="btnSendLua" title="Upload .LUA straight to connected K10D SD card + !reload">send .LUA → K10D</button>
         </div>
-        <div class="mob-only-row">
-          <button class="dt-btn" id="btnMobResetAll" style="width:100%;justify-content:center;min-height:38px">reset all modules</button>
+        <div class="mob-only-row" style="gap:8px">
+          <button class="dt-btn" id="btnMobResetAll" style="flex:1;justify-content:center;min-height:38px">reset all modules</button>
+          <button class="dt-btn primary" id="btnInstallPwa" onclick="__k10InstallPwa()" style="display:none;flex:1;justify-content:center;min-height:38px">install app</button>
         </div>
         <div class="k10d-send-status" id="k10dSendStatus"></div>
         <div class="foot-credit">
@@ -778,6 +791,26 @@ document.addEventListener("fullscreenchange", function() {
   if (btn) btn.classList.toggle("active", !!document.fullscreenElement);
   window.dispatchEvent(new Event("resize"));
 });
+var __k10DeferredPrompt = null;
+window.addEventListener("beforeinstallprompt", function(e) {
+  e.preventDefault();
+  __k10DeferredPrompt = e;
+  var b = document.getElementById("btnInstallPwa");
+  if (b) b.style.display = "inline-flex";
+});
+window.addEventListener("appinstalled", function() {
+  __k10DeferredPrompt = null;
+  var b = document.getElementById("btnInstallPwa");
+  if (b) b.style.display = "none";
+});
+function __k10InstallPwa() {
+  if (!__k10DeferredPrompt) return;
+  __k10DeferredPrompt.prompt();
+  __k10DeferredPrompt.userChoice.catch(function(){}).finally(function() { __k10DeferredPrompt = null; });
+}
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+  navigator.serviceWorker.register("./sw.js").catch(function(){});
+}
 </script>
 
 <!-- K10D USB Camera Link Modal (WebSerial + WebUSB) -->
@@ -844,6 +877,6 @@ document.addEventListener("fullscreenchange", function() {
   </div>
 </div>
 
-<script src="filmlab.js?v=mob2"></script>
+<script src="filmlab.js?v=mob3"></script>
 </body>
 </html>
