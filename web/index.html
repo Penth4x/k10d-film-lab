@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>K10D Film Lab — Darkroom</title>
+<style>
+  :root {
+    --bg-canvas: #141414;
+    --bg-dock: #212121;
+    --bg-mod: #292929;
+    --bg-mod-hdr: #303030;
+    --bg-ctrl: #1b1b1b;
+    --bg-hover: #383838;
+    --border: #171717;
+    --hairline: #3b3b3b;
+    --text: #d6d6d6;
+    --text-dim: #8f8f8f;
+    --text-mute: #636363;
+    --accent: #d4943a;
+    --bar-fill: #4b657d;
+    --bar-fill-hi: #5c7c99;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg-canvas); color: var(--text); font-family: var(--sans); font-size: 12px; -webkit-font-smoothing: antialiased; }
+  body { display: flex; flex-direction: column; }
+
+  header {
+    height: 34px; background: #1c1c1c; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 10px; gap: 12px; flex-shrink: 0;
+  }
+  .hdr-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .logo { font-size: 12px; font-weight: 700; letter-spacing: 0.6px; color: #e2e2e2; white-space: nowrap; }
+  .logo span { color: var(--accent); font-weight: 600; margin-left: 4px; font-size: 11px; }
+  .hdr-sep { width: 1px; height: 14px; background: var(--hairline); }
+  .hdr-meta { font-family: var(--mono); font-size: 11px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hdr-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+
+  .dt-btn, .dt-file {
+    background: #2c2c2c; color: var(--text); border: 1px solid #3c3c3c; border-radius: 2px;
+    padding: 3px 9px; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 5px; transition: background .12s, border-color .12s;
+  }
+  .dt-btn:hover, .dt-file:hover { background: var(--bg-hover); border-color: #505050; }
+  .dt-btn.active { background: #3b352c; border-color: var(--accent); color: #f0c47a; }
+  .dt-btn.primary { background: #b87c28; border-color: #cf923a; color: #121212; font-weight: 600; }
+  .dt-btn.primary:hover { background: #cf9036; }
+  .dt-file input { display: none; }
+
+  .workspace { flex: 1; display: grid; grid-template-columns: 268px 1fr 324px; min-height: 0; }
+  aside { background: var(--bg-dock); display: flex; flex-direction: column; min-height: 0; user-select: none; }
+  aside.left { border-right: 1px solid var(--border); }
+  aside.right { border-left: 1px solid var(--border); }
+
+  .scope-panel { padding: 8px; background: #1d1d1d; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .scope-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; }
+  .scope-box { position: relative; background: #131313; border: 1px solid #2e2e2e; height: 92px; cursor: ew-resize; user-select: none; }
+  #histCanvas { width: 100%; height: 100%; display: block; }
+  .hist-zone-hint {
+    position: absolute; top: 3px; left: 5px; font-family: var(--mono); font-size: 9.5px;
+    color: #d8d8d8; background: rgba(18,18,18,0.78); padding: 1px 5px; border-radius: 2px;
+    pointer-events: none; opacity: 0; transition: opacity .12s;
+  }
+  .scope-box:hover .hist-zone-hint, .scope-box.dragging .hist-zone-hint { opacity: 1; }
+
+  .dock-section { display: flex; flex-direction: column; border-bottom: 1px solid var(--border); }
+  .dock-section.grow { flex: 1; min-height: 0; }
+  .dock-hdr {
+    height: 26px; padding: 0 9px; background: var(--bg-mod-hdr); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600;
+    color: #cccccc; text-transform: lowercase; letter-spacing: 0.2px;
+  }
+  .dock-hdr .sub-count { font-family: var(--mono); font-size: 10px; color: var(--text-dim); font-weight: 400; }
+
+  .styles-controls { padding: 6px 8px; background: var(--bg-dock); border-bottom: 1px solid #2d2d2d; }
+  .dt-search {
+    width: 100%; background: var(--bg-ctrl); border: 1px solid #353535; color: var(--text);
+    padding: 4px 7px; border-radius: 2px; font-size: 11px; margin-bottom: 6px; outline: none;
+  }
+  .dt-search:focus { border-color: var(--bar-fill-hi); }
+  .cat-bar { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; }
+  .cat-btn {
+    text-align: center; font-size: 10px; padding: 3px 0; background: #282828; border: 1px solid #333;
+    color: var(--text-dim); cursor: pointer; border-radius: 2px;
+  }
+  .cat-btn:hover { color: var(--text); background: #333; }
+  .cat-btn.active { background: #3a3a3a; color: #f0f0f0; border-color: var(--accent); font-weight: 600; }
+
+  .preset-list { flex: 1; overflow-y: auto; padding: 4px 6px; display: flex; flex-direction: column; gap: 1px; }
+  .preset-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 7px; border-radius: 2px; cursor: pointer; border-left: 2px solid transparent;
+    background: transparent; transition: background .08s;
+  }
+  .preset-row:hover { background: #2c2c2c; }
+  .preset-row.active { background: #33302b; border-left-color: var(--accent); }
+  .preset-name { font-size: 11.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .preset-row.active .preset-name { color: #f5f5f5; font-weight: 600; }
+  .preset-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; font-family: var(--mono); font-size: 10px; color: var(--text-dim); }
+  .cat-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .cat-dot.bw { background: #9ca3af; }
+  .cat-dot.neg { background: #d4943a; }
+  .cat-dot.slide { background: #60a5fa; }
+  .cat-dot.sig { background: #34d399; }
+
+  .export-body { padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--bg-dock); }
+  .export-target { font-family: var(--mono); font-size: 10px; color: var(--text-dim); background: var(--bg-ctrl); border: 1px solid #2f2f2f; padding: 4px 6px; border-radius: 2px; }
+  .export-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .export-btns .dt-btn { justify-content: center; padding: 5px 6px; }
+  .foot-credit { font-size: 9.5px; color: var(--text-mute); line-height: 1.35; }
+
+  main { display: flex; flex-direction: column; min-height: 0; background: var(--bg-canvas); position: relative; }
+  .viewport { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; padding: 14px; overflow: hidden; }
+  .canvas-frame {
+    position: relative; display: inline-block; border: 1px solid #2b2b2b;
+    max-width: 100%; max-height: 100%; cursor: ew-resize; user-select: none; background: #0d0d0d;
+  }
+  #viewCanvas { display: block; max-width: 100%; max-height: calc(100vh - 96px); object-fit: contain; }
+  .wipe-line { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,0.72); pointer-events: none; }
+  .wipe-knob {
+    position: absolute; top: 50%; left: -11px; width: 22px; height: 22px; margin-top: -11px;
+    border-radius: 50%; background: rgba(24,24,24,0.88); border: 1px solid rgba(255,255,255,0.65);
+    color: #e5e5e5; font-size: 9px; display: flex; align-items: center; justify-content: center; letter-spacing: -1px;
+  }
+  .wipe-label {
+    position: absolute; bottom: 8px; padding: 2px 7px; font-size: 10px; font-weight: 500;
+    background: rgba(18,18,18,0.76); color: #cccccc; border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 2px; pointer-events: none; letter-spacing: 0.2px;
+  }
+  .wipe-label.left { left: 8px; color: #aaaaaa; }
+  .wipe-label.right { right: 8px; color: #f0d6a8; }
+
+  .bottom-bar {
+    height: 28px; background: #1c1c1c; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 10px; flex-shrink: 0;
+  }
+  .bottom-info { font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; }
+  .bottom-info strong { color: var(--text); font-weight: 600; white-space: nowrap; }
+  .bottom-info span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bottom-tools { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .mini-toggle {
+    background: #282828; border: 1px solid #383838; color: var(--text-dim); font-size: 10px;
+    padding: 2px 7px; border-radius: 2px; cursor: pointer; white-space: nowrap;
+  }
+  .mini-toggle:hover { color: var(--text); }
+  .mini-toggle.active { background: #36322b; border-color: var(--accent); color: #f0c47a; }
+
+  .mod-tabs {
+    display: grid; grid-template-columns: repeat(5, 1fr); background: #1c1c1c;
+    border-bottom: 1px solid var(--border); padding: 4px 6px; gap: 3px; flex-shrink: 0;
+  }
+  .mod-tab {
+    text-align: center; font-size: 10.5px; padding: 4px 0; color: var(--text-dim);
+    cursor: pointer; border-radius: 2px; border: 1px solid transparent; text-transform: lowercase;
+  }
+  .mod-tab:hover { color: var(--text); background: #2a2a2a; }
+  .mod-tab.active { background: #323232; color: #f0f0f0; border-bottom: 2px solid var(--accent); font-weight: 600; }
+
+  .mod-stack { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 5px; }
+  .dyn-stack { display: flex; flex-direction: column; gap: 5px; }
+  .dt-mod { background: var(--bg-mod); border: 1px solid var(--border); border-radius: 2px; overflow: hidden; flex-shrink: 0; }
+  .dt-mod.hidden-by-filter { display: none; }
+  .dt-mod-hdr {
+    height: 28px; padding: 0 6px; background: var(--bg-mod-hdr);
+    display: flex; align-items: center; justify-content: space-between; cursor: pointer; gap: 4px;
+  }
+  .dt-mod-hdr:hover { background: #363636; }
+  .mod-hdr-l { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .pwr-btn {
+    width: 16px; height: 16px; border-radius: 50%; border: 1px solid #525252; background: #232323;
+    color: #5c5c5c; font-size: 10px; display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0; line-height: 1; padding: 0;
+  }
+  .pwr-btn.on { border-color: var(--accent); color: var(--accent); background: rgba(212,148,58,0.14); }
+  .pwr-btn.locked { opacity: 0.7; cursor: default; }
+  .mod-name { font-size: 11px; font-weight: 600; color: #d0d0d0; text-transform: lowercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mod-inst-num { color: var(--accent); font-family: var(--mono); font-size: 10px; margin-left: 3px; }
+  .dt-mod.bypassed .mod-name { color: var(--text-dim); font-weight: 500; }
+  .mod-hdr-r { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .mod-tag { font-family: var(--mono); font-size: 8.5px; color: var(--text-mute); padding: 1px 4px; background: #232323; border-radius: 2px; margin-right: 2px; }
+  .icon-btn {
+    background: none; border: none; color: var(--text-dim); cursor: pointer; font-size: 11px;
+    width: 17px; height: 17px; display: inline-flex; align-items: center; justify-content: center; border-radius: 2px; padding: 0;
+  }
+  .icon-btn:hover { color: #fff; background: #424242; }
+  .icon-btn.del:hover { color: #f87171; background: rgba(248,113,113,0.15); }
+  .chev { font-size: 10px; color: var(--text-dim); width: 12px; text-align: center; }
+
+  .dt-mod-body { padding: 8px 9px 9px; display: flex; flex-direction: column; gap: 7px; border-top: 1px solid #222; }
+  .dt-mod.collapsed .dt-mod-body { display: none; }
+  .dt-mod.bypassed .dt-mod-body { opacity: 0.52; }
+
+  .bauhaus {
+    position: relative; height: 22px; background: var(--bg-ctrl); border: 1px solid #343434;
+    border-radius: 2px; overflow: hidden; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 7px; cursor: ew-resize;
+  }
+  .bauhaus:hover { border-color: #4c4c4c; }
+  .bauhaus-fill { position: absolute; top: 0; bottom: 0; left: 0; background: var(--bar-fill); opacity: 0.55; pointer-events: none; }
+  .bauhaus-lbl { position: relative; z-index: 1; font-size: 11px; color: #c8c8c8; pointer-events: none; }
+  .bauhaus-val { position: relative; z-index: 1; font-family: var(--mono); font-size: 10.5px; color: #ededed; pointer-events: none; }
+  .bauhaus input[type=range] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; margin: 0; z-index: 2; }
+
+  .dt-field { display: grid; grid-template-columns: 98px 1fr; align-items: center; gap: 6px; font-size: 11px; }
+  .dt-field label { color: var(--text-dim); }
+  .dt-field select, .dt-field input[type=text] {
+    width: 100%; background: var(--bg-ctrl); color: var(--text); border: 1px solid #353535;
+    border-radius: 2px; padding: 3px 6px; font-size: 11px; outline: none; min-width: 0;
+  }
+  .dt-field select:focus, .dt-field input[type=text]:focus { border-color: var(--bar-fill-hi); }
+
+  .dt-check { display: flex; align-items: center; gap: 7px; font-size: 11px; color: #c4c4c4; cursor: pointer; }
+  .dt-check input {
+    appearance: none; -webkit-appearance: none; width: 13px; height: 13px; border-radius: 2px;
+    background: var(--bg-ctrl); border: 1px solid #525252; cursor: pointer; position: relative; flex-shrink: 0;
+  }
+  .dt-check input:checked { background: var(--accent); border-color: var(--accent); }
+  .dt-check input:checked::after {
+    content: ""; position: absolute; left: 3px; top: 0px; width: 4px; height: 8px;
+    border: solid #141414; border-width: 0 2px 2px 0; transform: rotate(45deg);
+  }
+
+  .dct-row { display: flex; align-items: center; gap: 10px; background: #1e1e1e; border: 1px solid #303030; padding: 6px; border-radius: 2px; }
+  .dct-mini-cv { width: 48px; height: 48px; image-rendering: pixelated; border: 1px solid #3a3a3a; flex-shrink: 0; }
+  .dct-caption { font-size: 10px; color: var(--text-dim); line-height: 1.4; }
+
+  .filmic-graph-wrap { background: #151515; border: 1px solid #333; border-radius: 2px; padding: 4px; position: relative; }
+  #filmicCanvas { width: 100%; height: 122px; display: block; cursor: ew-resize; user-select: none; }
+  .filmic-legend { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 9.5px; color: var(--text-dim); margin-top: 3px; padding: 0 2px; gap: 4px; }
+  .filmic-legend .leg-lat { color: #d4943a; }
+  .filmic-legend .leg-hn  { color: #67b0d6; }
+  .auto-pill { background: #2c2c2c; border: 1px solid #454545; color: #d8d8d8; font-family: var(--sans); font-size: 9.5px; padding: 1px 6px; border-radius: 2px; cursor: pointer; }
+  .auto-pill:hover { background: #3b352c; border-color: var(--accent); color: #f0c47a; }
+
+  .hw-dump { font-family: var(--mono); font-size: 10px; line-height: 1.55; color: var(--text-dim); background: #1a1a1a; border: 1px solid #303030; padding: 7px; border-radius: 2px; word-break: break-word; }
+  .hw-dump b { color: #c8d6e5; font-weight: 600; }
+
+  .drop-overlay {
+    position: absolute; inset: 14px; border: 2px dashed var(--accent); background: rgba(18,18,18,0.9);
+    display: none; align-items: center; justify-content: center; font-size: 15px; font-weight: 600;
+    color: var(--accent); z-index: 30; border-radius: 3px;
+  }
+  .drop-overlay.show { display: flex; }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: #1b1b1b; }
+  ::-webkit-scrollbar-thumb { background: #3c3c3c; border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: #4f4f4f; }
+</style>
+</head>
+<body>
+<header>
+  <div class="hdr-left">
+    <div class="logo">K10D FILM LAB <span>darkroom</span></div>
+    <div class="hdr-sep"></div>
+    <div class="hdr-meta" id="hdrMeta">Loading Milbeaut PRIME WASM...</div>
+  </div>
+  <div class="hdr-actions">
+    <label class="dt-file">open .DNG / .raw<input type="file" id="dngInput" accept=".dng,.DNG,.raw,.RAW" /></label>
+    <button class="dt-btn" id="btnResetAll" title="Reset all modules to stock baseline">reset all</button>
+    <button class="dt-btn" id="btnSavePng">save PNG</button>
+  </div>
+</header>
+
+<div class="workspace">
+  <aside class="left">
+    <div class="scope-panel">
+      <div class="scope-hdr">
+        <span>histogram</span>
+        <span id="scopeStats">drag: black · exp · white</span>
+      </div>
+      <div class="scope-box" id="scopeBox">
+        <canvas id="histCanvas" width="250" height="90"></canvas>
+        <div class="hist-zone-hint" id="histZoneHint"></div>
+      </div>
+    </div>
+
+    <div class="dock-section grow">
+      <div class="dock-hdr">
+        <span>film styles</span>
+        <span class="sub-count" id="styleCount">55 styles</span>
+      </div>
+      <div class="styles-controls">
+        <input type="text" id="presetSearch" class="dt-search" placeholder="filter styles (HP5, Velvia, Portra...)" />
+        <div class="cat-bar" id="catTabs">
+          <div class="cat-btn active" data-cat="ALL">all</div>
+          <div class="cat-btn" data-cat="K10D Signature">k10d</div>
+          <div class="cat-btn" data-cat="Black and White">b&amp;w</div>
+          <div class="cat-btn" data-cat="Color Negative">neg</div>
+          <div class="cat-btn" data-cat="Color Slide">slide</div>
+        </div>
+      </div>
+      <div class="preset-list" id="presetList"></div>
+    </div>
+
+    <div class="dock-section">
+      <div class="dock-hdr">
+        <span>export to camera SD</span>
+        <span class="sub-count" id="exportModeTag">HW K10F v3</span>
+      </div>
+      <div class="export-body">
+        <div class="export-target" id="exportTarget">C:\RECIPES\K10DSTOC.K10</div>
+        <div class="export-btns">
+          <button class="dt-btn primary" id="btnExportK10">export .K10</button>
+          <button class="dt-btn" id="btnExportLua">export .LUA</button>
+        </div>
+        <div class="foot-credit">
+          51 MIT <b>t3mujinpack</b> stocks · QEMU hardware + K10D firmware WASM
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <main id="dropZone">
+    <div class="drop-overlay" id="dropOverlay">Drop K10D .DNG / .raw or .K10 recipe</div>
+    <div class="viewport">
+      <div class="canvas-frame" id="canvasStage">
+        <canvas id="viewCanvas" width="968" height="648"></canvas>
+        <div class="wipe-line" id="wipeLine" style="left:50%"><div class="wipe-knob">◄►</div></div>
+        <div class="wipe-label left" id="tagLeft">original</div>
+        <div class="wipe-label right" id="tagRight">active style</div>
+      </div>
+    </div>
+    <div class="bottom-bar">
+      <div class="bottom-info" id="bottomInfo">
+        <strong id="botStock">Loading...</strong>
+        <span id="botEngine">—</span>
+      </div>
+      <div class="bottom-tools">
+        <button class="mini-toggle active" id="btnWipe">split view</button>
+        <button class="mini-toggle" id="btnZoom11" title="Toggle Full-Frame Fit vs 1:1 native pixel zoom (2× on built-in sample)">fit</button>
+      </div>
+    </div>
+  </main>
+
+  <aside class="right">
+    <div class="mod-tabs" id="modTabs">
+      <div class="mod-tab active" data-group="all">all</div>
+      <div class="mod-tab" data-group="active">active</div>
+      <div class="mod-tab" data-group="base">base</div>
+      <div class="mod-tab" data-group="tone">color</div>
+      <div class="mod-tab" data-group="fx">effects</div>
+    </div>
+
+    <div class="mod-stack" id="modStack">
+
+      <!-- Fixed Sensor Front-End Modules (12-bit RAW domain, single-instance) -->
+      <div class="dt-mod" data-mod="exposure" data-group="base">
+        <div class="dt-mod-hdr">
+          <div class="mod-hdr-l">
+            <button class="pwr-btn on locked" title="Always active">⏻</button>
+            <span class="mod-name">exposure</span>
+          </div>
+          <div class="mod-hdr-r">
+            <span class="mod-tag">AFE</span>
+            <button class="icon-btn mod-reset" data-reset="exposure" title="Reset exposure">↺</button>
+            <span class="chev">▾</span>
+          </div>
+        </div>
+        <div class="dt-mod-body">
+          <div class="bauhaus" data-default="0">
+            <div class="bauhaus-fill" id="fExp"></div>
+            <span class="bauhaus-lbl">exposure</span>
+            <span class="bauhaus-val" id="vExp">+0.0 EV</span>
+            <input type="range" id="slExp" min="-20" max="20" value="0" step="1" />
+          </div>
+        </div>
+      </div>
+
+      <div class="dt-mod collapsed" data-mod="wb" data-group="base">
+        <div class="dt-mod-hdr">
+          <div class="mod-hdr-l">
+            <button class="pwr-btn on locked" title="Always active">⏻</button>
+            <span class="mod-name">white balance</span>
+          </div>
+          <div class="mod-hdr-r">
+            <span class="mod-tag">B2Y</span>
+            <button class="icon-btn mod-reset" data-reset="wb" title="Reset white balance">↺</button>
+            <span class="chev">▸</span>
+          </div>
+        </div>
+        <div class="dt-mod-body">
+          <div class="bauhaus" data-default="447">
+            <div class="bauhaus-fill" id="fWbR"></div>
+            <span class="bauhaus-lbl">red gain</span>
+            <span class="bauhaus-val" id="vWbR">1.75</span>
+            <input type="range" id="slWbR" min="180" max="640" value="447" />
+          </div>
+          <div class="bauhaus" data-default="406">
+            <div class="bauhaus-fill" id="fWbB"></div>
+            <span class="bauhaus-lbl">blue gain</span>
+            <span class="bauhaus-val" id="vWbB">1.59</span>
+            <input type="range" id="slWbB" min="180" max="640" value="406" />
+          </div>
+        </div>
+      </div>
+
+      <div class="dt-mod" data-mod="filmic" data-group="tone">
+        <div class="dt-mod-hdr">
+          <div class="mod-hdr-l">
+            <button class="pwr-btn on" id="pwrFilmic" title="Toggle filmic rgb tone mapper">⏻</button>
+            <span class="mod-name">filmic rgb</span>
+          </div>
+          <div class="mod-hdr-r">
+            <span class="mod-tag">0xC000+B000</span>
+            <button class="icon-btn mod-reset" data-reset="filmic" title="Reset filmic rgb">↺</button>
+            <span class="chev">▾</span>
+          </div>
+        </div>
+        <div class="dt-mod-body">
+          <div class="filmic-graph-wrap">
+            <canvas id="filmicCanvas" width="288" height="122"></canvas>
+            <div class="filmic-legend">
+              <span id="filmicDrLbl">DR 10.0 EV</span>
+              <span class="leg-lat">■ lat</span>
+              <span class="leg-hn">┄ 0xB000</span>
+              <button type="button" class="auto-pill" id="btnFilmicAuto" title="Auto-tune white & black EV from scene histogram">auto</button>
+            </div>
+          </div>
+          <div class="bauhaus" data-default="28">
+            <div class="bauhaus-fill" id="fFilmicWhite"></div>
+            <span class="bauhaus-lbl">white relative exp</span>
+            <span class="bauhaus-val" id="vFilmicWhite">+2.8 EV</span>
+            <input type="range" id="slFilmicWhite" min="15" max="80" value="28" step="1" />
+          </div>
+          <div class="bauhaus" data-default="-72">
+            <div class="bauhaus-fill" id="fFilmicBlack"></div>
+            <span class="bauhaus-lbl">black relative exp</span>
+            <span class="bauhaus-val" id="vFilmicBlack">-7.2 EV</span>
+            <input type="range" id="slFilmicBlack" min="-120" max="-30" value="-72" step="1" />
+          </div>
+          <div class="bauhaus" data-default="112">
+            <div class="bauhaus-fill" id="fFilmicContrast"></div>
+            <span class="bauhaus-lbl">contrast</span>
+            <span class="bauhaus-val" id="vFilmicContrast">1.12</span>
+            <input type="range" id="slFilmicContrast" min="80" max="180" value="112" step="1" />
+          </div>
+          <div class="bauhaus" data-default="25">
+            <div class="bauhaus-fill" id="fFilmicLat"></div>
+            <span class="bauhaus-lbl">latitude</span>
+            <span class="bauhaus-val" id="vFilmicLat">25%</span>
+            <input type="range" id="slFilmicLat" min="5" max="65" value="25" step="1" />
+          </div>
+          <div class="bauhaus" data-default="0">
+            <div class="bauhaus-fill" id="fFilmicBal"></div>
+            <span class="bauhaus-lbl">shadows / highlights</span>
+            <span class="bauhaus-val" id="vFilmicBal">0%</span>
+            <input type="range" id="slFilmicBal" min="-50" max="50" value="0" step="1" />
+          </div>
+          <div class="bauhaus" data-default="25">
+            <div class="bauhaus-fill" id="fFilmicDesat"></div>
+            <span class="bauhaus-lbl">highlight desat</span>
+            <span class="bauhaus-val" id="vFilmicDesat">25%</span>
+            <input type="range" id="slFilmicDesat" min="0" max="100" value="25" step="1" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Dynamic Multi-Instance Pipeline Modules (duplicate ⧉, reorder ↑/↓, remove ×) -->
+      <div class="dyn-stack" id="dynStack"></div>
+
+      <!-- Read-Only Milbeaut Hardware Inspector (Collapsed by default) -->
+      <div class="dt-mod collapsed" data-mod="hw" data-group="base">
+        <div class="dt-mod-hdr">
+          <div class="mod-hdr-l">
+            <button class="pwr-btn on locked" title="Read-only register inspector">i</button>
+            <span class="mod-name">milbeaut hardware</span>
+          </div>
+          <div class="mod-hdr-r">
+            <span class="mod-tag">MMIO</span>
+            <span class="chev">▸</span>
+          </div>
+        </div>
+        <div class="dt-mod-body">
+          <div class="hw-dump" id="hwDump">Waiting for pipeline run...</div>
+        </div>
+      </div>
+
+    </div>
+  </aside>
+</div>
+
+<script src="filmlab.js"></script>
+</body>
+</html>

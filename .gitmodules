@@ -1,0 +1,8 @@
+[submodule "third_party/k10d-firmware-c"]
+	path = third_party/k10d-firmware-c
+	url = https://github.com/Penth4x/k10d-firmware-c.git
+	branch = custom/lvgl-lua-poc
+[submodule "third_party/qemu"]
+	path = third_party/qemu
+	url = https://github.com/Penth4x/qemu.git
+	branch = frn-publish

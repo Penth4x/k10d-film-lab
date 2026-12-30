@@ -1,0 +1,1785 @@
+/* K10D Film Lab — Darktable Multi-Instance Darkroom Controller for prime_isp.wasm
+ * Drives atomic Milbeaut M-4 PRIME hardware stages (B2Y, Filmic 0xC000+B000,
+ * 0x400A 8x8 DCT, Dual-RESCON 4:4:4 KAN) + K10D firmware software FX kernels.
+ */
+(() => {
+  "use strict";
+
+  const K10_HDR_OB_PEDESTAL     = 1 << 0;
+  const K10_HDR_GMACTL_SHARED   = 1 << 1;
+  const K10_HDR_HN_B000         = 1 << 2;
+  const K10_OP_DCT400A          = 4;
+  const K10_OP_RESCON_CHROMA    = 5;
+  const K10_OP_GRAIN            = 8;
+  const K10_OP_VIGNETTE         = 9;
+  const K10_OP_MONO_LOCK        = 10;
+  const K10_OP_QUARTZ_DATE      = 11;
+  const K10_OP_RESCON_UP444     = 12;
+  const K10_OP_RESCON_444_MAT   = 13;
+  const K10_OP_RESCON_DN422     = 14;
+  const K10_OP_RESCON_BOOST_444 = 15;
+  const K10_OP_DEHAZE           = 16;
+  const K10_OP_DESQUEEZE        = 17;
+
+  let wasm = null;
+  let db = null;
+  let activePreset = null;
+  let lastCompiledK10 = null; // Exact K10F v3 binary that WASM just executed!
+  let lastK10Trace = [];
+  let lastK10OpCount = 0;
+  let currentCat = "ALL";
+  let currentModGroup = "all";
+  let splitWipe = true;
+  let wipeFrac = 0.50;
+  let draggingWipe = false;
+  let histHoverZone = null;
+  let filmicHoverZone = null;
+  let filmicPower = true;
+
+  let imgW = 968, imgH = 648, imgXPar = 0, imgYPar = 0;
+  let imgName = "IMGP1192.raw (full frame)";
+  let fullRawState = null;
+  let zoom11 = false;
+  let baseWbR = 380, baseWbB = 424;
+  let baseRgbaCache = null;
+  let activeRgbaCache = null;
+
+  let nextUid = 1;
+  let pipeInstances = [];
+
+  const $ = (id) => document.getElementById(id);
+
+  function buildSrgb4096() {
+    const out = new Uint8Array(4096);
+    for (let i = 0; i < 4096; i++) {
+      const x = i / 4095.0;
+      const y = x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1.0 / 2.4) - 0.055;
+      out[i] = Math.max(0, Math.min(255, Math.round(y * 255)));
+    }
+    return out;
+  }
+  const SRGB_4096 = buildSrgb4096();
+
+  function expandPerceptual129To4096(k129, gamma = 2.2) {
+    const out = new Uint8Array(4096);
+    const invG = 1.0 / gamma;
+    const nMax = k129.length - 1;
+    for (let i = 0; i < 4096; i++) {
+      const pos = Math.pow(i / 4095.0, invG) * nMax;
+      const i0 = Math.min(nMax - 1, Math.floor(pos));
+      const f = pos - i0;
+      out[i] = Math.max(0, Math.min(255, Math.round(k129[i0] * (1 - f) + k129[i0 + 1] * f)));
+    }
+    return out;
+  }
+
+  function expand33To256(k33) {
+    const out = new Uint8Array(256);
+    const nMax = k33.length - 1;
+    for (let i = 0; i < 256; i++) {
+      const pos = (i / 255.0) * nMax;
+      const i0 = Math.min(nMax - 1, Math.floor(pos));
+      const f = pos - i0;
+      out[i] = Math.max(0, Math.min(255, Math.round(k33[i0] * (1 - f) + k33[i0 + 1] * f)));
+    }
+    return out;
+  }
+
+  function findPresetById(id) {
+    return db.presets.find((p) => p.id === id) || db.presets[0];
+  }
+
+  /* ---- Multi-Instance Module Definitions (100% Real K10D Hardware + Firmware Kernels) ---- */
+  const MOD_META = {
+    haze:  { name: "haze removal",          tag: "DEHAZE", group: "base" },
+    cbrgb: { name: "color balance rgb",     tag: "B2Y+RESCON", group: "tone" },
+    film:  { name: "film emulation",        tag: "KAN HW", group: "tone" },
+    paper: { name: "tone & darkroom paper", tag: "RESCON", group: "tone" },
+    dct:   { name: "spectral grain (0x400a)", tag: "DCT",  group: "fx"   },
+    grain: { name: "film grain",            tag: "FW SW",  group: "fx"   },
+    lens:  { name: "vignette, desq & date", tag: "FW SW",  group: "fx"   },
+  };
+
+  function defaultParams(type) {
+    if (type === "haze")  return { strength: 0, distance: 60 };
+    if (type === "cbrgb") return { vib: 0, chr: 0, sat: 0, bril: 0, shad: 0, mid: 0, high: 0, tint: 0 };
+    if (type === "film")  return { presetId: "k10d_natural", engine: "hw", monoLock: false, bwFilter: 0 };
+    if (type === "paper") return { paper: "none", resconC: 0 };
+    if (type === "dct")   return { dctY: true, hp5: true, tauY: 16, passes: 4, dctC: false, tauC: 24 };
+    if (type === "grain") return { amt: 0 };
+    if (type === "lens")  return { vig: 0, desq: 0, quartz: false, date: "261225" };
+    return {};
+  }
+
+  function createInstance(type, overrides = {}) {
+    return {
+      uid: nextUid++,
+      type,
+      on: overrides.on ?? false,
+      collapsed: overrides.collapsed ?? true,
+      p: { ...defaultParams(type), ...(overrides.p || {}) },
+    };
+  }
+
+  function initDefaultStack() {
+    pipeInstances = [
+      createInstance("haze",  { on: false, collapsed: true }),
+      createInstance("cbrgb", { on: false, collapsed: false }),
+      createInstance("film",  { on: false, collapsed: true, p: { presetId: "k10d_natural", engine: "hw", monoLock: false, bwFilter: 0 } }),
+      createInstance("paper", { on: false, collapsed: true }),
+      createInstance("dct",   { on: false, collapsed: true }),
+      createInstance("grain", { on: false, collapsed: true }),
+      createInstance("lens",  { on: false, collapsed: true }),
+    ];
+  }
+
+  function getPrimaryFilmInst() {
+    return pipeInstances.find((x) => x.type === "film") || null;
+  }
+
+  /* ---- Darktable Filmic RGB Math (hardness = log(0.1845)/log(tGrey)) ---- */
+  function evalFilmicLogSpline(t, tGrey, t1, t2, y1, y2, m) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    if (t < t1) {
+      const u = t / Math.max(t1, 1e-4);
+      const p = Math.max(0.35, Math.min(4.0, (m * t1) / Math.max(y1, 1e-4)));
+      return y1 * Math.pow(u, p);
+    }
+    if (t > t2) {
+      const v = (1 - t) / Math.max(1 - t2, 1e-4);
+      const q = Math.max(0.35, Math.min(4.0, (m * (1 - t2)) / Math.max(1 - y2, 1e-4)));
+      return 1 - (1 - y2) * Math.pow(v, q);
+    }
+    return tGrey + m * (t - tGrey);
+  }
+
+  function evalFilmicSrgb(t, fp) {
+    const sLog = evalFilmicLogSpline(t, fp.tGrey, fp.t1, fp.t2, fp.y1, fp.y2, fp.m);
+    const yLin = Math.pow(Math.max(0, Math.min(1, sLog)), fp.hardness);
+    return yLin <= 0.0031308 ? 12.92 * yLin : 1.055 * Math.pow(yLin, 1.0 / 2.4) - 0.055;
+  }
+
+  function computeFilmicParams() {
+    const whiteEv  = parseInt($("slFilmicWhite").value, 10) / 10.0;
+    const blackEv  = parseInt($("slFilmicBlack").value, 10) / 10.0;
+    const contrast = parseInt($("slFilmicContrast").value, 10) / 100.0;
+    const lat      = parseInt($("slFilmicLat").value, 10) / 100.0;
+    const bal      = parseInt($("slFilmicBal").value, 10) / 100.0;
+    const desat    = parseInt($("slFilmicDesat").value, 10) / 100.0;
+    const dr       = Math.max(3.0, whiteEv - blackEv);
+    const grey     = 0.1845;
+    const tGrey    = Math.max(0.15, Math.min(0.88, -blackEv / dr));
+    const hardness = Math.log(grey) / Math.log(tGrey);
+    const halfLat  = lat * 0.5 * Math.min(tGrey, 1 - tGrey);
+    const shift    = bal * 0.40 * (1 - lat);
+    const t1       = Math.max(0.05, Math.min(tGrey - 0.03, tGrey - halfLat + shift));
+    const t2       = Math.min(0.95, Math.max(tGrey + 0.03, tGrey + halfLat + shift));
+    // DR-invariant display-linear slope at middle grey: contrast=1.0 is exact 1:1 regardless of DR!
+    let m = contrast * (dr * Math.LN2 * tGrey) / hardness;
+    const mMaxLo = (tGrey - 0.04) / Math.max(tGrey - t1, 0.02);
+    const mMaxHi = (0.96 - tGrey) / Math.max(t2 - tGrey, 0.02);
+    m = Math.max(0.20, Math.min(m, mMaxLo, mMaxHi));
+    const y1 = tGrey - m * (tGrey - t1);
+    const y2 = tGrey + m * (t2 - tGrey);
+    const hnStart = Math.min(0.94, Math.max(t2, tGrey + 0.50 * (1.0 - tGrey)));
+    return { whiteEv, blackEv, dr, grey, tGrey, hardness, t1, t2, y1, y2, m, desat, hnStart };
+  }
+
+  function buildFilmicTables() {
+    const fp = computeFilmicParams();
+    const lut = new Uint8Array(4096);
+    const hn  = new Uint8Array(4096);
+    const log2 = Math.log2;
+    const hnStart = fp.hnStart;
+    for (let i = 0; i < 4096; i++) {
+      if (i === 0) { lut[0] = 0; hn[0] = 128; continue; }
+      const x = i / 4095.0;
+      const ev = log2(x / fp.grey);
+      const t = Math.max(0, Math.min(1, (ev - fp.blackEv) / fp.dr));
+      const y = evalFilmicSrgb(t, fp);
+      lut[i] = Math.max(0, Math.min(255, Math.round(y * 255)));
+      if (fp.desat > 0.001 && t > hnStart) {
+        const u = Math.min(1, (t - hnStart) / Math.max(1 - hnStart, 0.05));
+        hn[i] = Math.min(255, Math.round(128 + 127 * fp.desat * (u * u * (3 - 2 * u))));
+      } else {
+        hn[i] = 128;
+      }
+    }
+    return { lut, hn, fp, hnStart };
+  }
+
+  function drawFilmicGraph(fp, hnStart) {
+    const cv = $("filmicCanvas");
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+    const W = cv.width, H = cv.height;
+    const pad = 6;
+    const iw = W - pad * 2, ih = H - pad * 2;
+    ctx.fillStyle = "#151515";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.strokeStyle = "#242424";
+    ctx.lineWidth = 1;
+    for (let k = 1; k < 4; k++) {
+      const gx = pad + (k / 4) * iw, gy = pad + (k / 4) * ih;
+      ctx.beginPath(); ctx.moveTo(gx, pad); ctx.lineTo(gx, pad + ih); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(pad, gy); ctx.lineTo(pad + iw, gy); ctx.stroke();
+    }
+
+    if (wasm && wasm.prime_get_ev_hist_buf) {
+      const evHist = new Uint32Array(wasm.memory.buffer, wasm.prime_get_ev_hist_buf(), 4 * 256);
+      let clipLo = 0, clipHi = 0, totalPix = 0;
+      for (let b = 0; b < 256; b++) {
+        const ev = -12.0 + (b / 255.0) * 16.0;
+        const yCnt = evHist[b];
+        totalPix += yCnt;
+        if (ev < fp.blackEv) clipLo += yCnt;
+        else if (ev > fp.whiteEv) clipHi += yCnt;
+      }
+      const binSm = [new Float32Array(256), new Float32Array(256), new Float32Array(256), new Float32Array(256)];
+      const tmp = new Float32Array(256);
+      for (let ch = 0; ch < 4; ch++) {
+        const dst = binSm[ch];
+        for (let b = 0; b < 256; b++) dst[b] = evHist[ch * 256 + b];
+        for (let pass = 0; pass < 2; pass++) {
+          for (let b = 0; b < 256; b++) {
+            tmp[b] = (dst[Math.max(0, b - 2)] + 4 * dst[Math.max(0, b - 1)] + 6 * dst[b] +
+                      4 * dst[Math.min(255, b + 1)] + dst[Math.min(255, b + 2)]) * (1 / 16);
+          }
+          dst.set(tmp);
+        }
+      }
+      const pxCurve = [new Float32Array(iw + 1), new Float32Array(iw + 1), new Float32Array(iw + 1), new Float32Array(iw + 1)];
+      let maxH = 1;
+      for (let ch = 0; ch < 4; ch++) {
+        const src = binSm[ch], out = pxCurve[ch];
+        for (let x = 0; x <= iw; x++) {
+          const ev = fp.blackEv + (x / iw) * fp.dr;
+          const bf = ((ev + 12.0) / 16.0) * 255.0;
+          if (bf <= 0 || bf >= 255) { out[x] = 0; continue; }
+          const i0 = Math.floor(bf), f = bf - i0;
+          const v = src[i0] * (1 - f) + src[Math.min(255, i0 + 1)] * f;
+          out[x] = v;
+          if (ev < 2.32 && v > maxH) maxH = v;
+        }
+      }
+      maxH *= 1.06;
+      const hCols = ["rgba(215,215,215,0.22)", "rgba(225,80,80,0.34)", "rgba(78,190,118,0.30)", "rgba(82,148,230,0.34)"];
+      const hStrokes = ["rgba(220,220,220,0.45)", "rgba(235,98,98,0.70)", "rgba(96,205,136,0.64)", "rgba(108,168,242,0.70)"];
+      for (let ch = 0; ch < 4; ch++) {
+        const out = pxCurve[ch];
+        ctx.beginPath();
+        ctx.moveTo(pad, pad + ih);
+        for (let x = 0; x <= iw; x++) {
+          const r = out[x] / maxH;
+          const hNorm = r <= 1.0 ? Math.pow(r, 0.82) : (1.0 - 0.04 / (1.0 + (r - 1.0) * 2.0));
+          ctx.lineTo(pad + x, pad + ih - hNorm * (ih * 0.92));
+        }
+        ctx.lineTo(pad + iw, pad + ih);
+        ctx.closePath();
+        ctx.fillStyle = hCols[ch]; ctx.fill();
+        ctx.strokeStyle = hStrokes[ch]; ctx.lineWidth = 1.0; ctx.stroke();
+      }
+      if (totalPix > 0) {
+        const loPct = (clipLo / totalPix) * 100, hiPct = (clipHi / totalPix) * 100;
+        if (loPct > 0.2) { ctx.fillStyle = "rgba(96,165,250,0.88)"; ctx.fillRect(pad, pad + ih - Math.min(ih, loPct * 4), 2, Math.min(ih, loPct * 4)); }
+        if (hiPct > 0.2) { ctx.fillStyle = "rgba(248,113,113,0.92)"; ctx.fillRect(pad + iw - 2, pad + ih - Math.min(ih, hiPct * 4), 2, Math.min(ih, hiPct * 4)); }
+      }
+    }
+
+    if (filmicHoverZone) {
+      ctx.fillStyle = "rgba(255,255,255,0.06)";
+      if (filmicHoverZone === "black") ctx.fillRect(pad, pad, iw * 0.33, ih);
+      else if (filmicHoverZone === "mid") ctx.fillRect(pad + iw * 0.33, pad, iw * 0.34, ih);
+      else if (filmicHoverZone === "white") ctx.fillRect(pad + iw * 0.67, pad, iw * 0.33, ih);
+    }
+
+    const lx1 = pad + fp.t1 * iw, lx2 = pad + fp.t2 * iw;
+    ctx.fillStyle = filmicPower ? "rgba(212,148,58,0.14)" : "rgba(120,120,120,0.08)";
+    ctx.fillRect(lx1, pad, lx2 - lx1, ih);
+
+    ctx.strokeStyle = "#363636";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(pad, pad + ih); ctx.lineTo(pad + iw, pad); ctx.stroke();
+
+    if (filmicPower && fp.desat > 0.01) {
+      ctx.strokeStyle = "rgba(103,176,214,0.85)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      for (let px = 0; px <= iw; px += 2) {
+        const t = px / iw;
+        let keep = 1.0;
+        if (t > hnStart) {
+          const u = Math.min(1, (t - hnStart) / Math.max(1 - hnStart, 0.05));
+          keep = 1.0 - fp.desat * (u * u * (3 - 2 * u));
+        }
+        const y = pad + (1 - keep) * ih;
+        if (px === 0) ctx.moveTo(pad + px, y); else ctx.lineTo(pad + px, y);
+      }
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = filmicPower ? "#e6e6e6" : "#666666";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    for (let px = 0; px <= iw; px++) {
+      const t = px / iw;
+      const cy = pad + (1 - evalFilmicSrgb(t, fp)) * ih;
+      if (px === 0) ctx.moveTo(pad + px, cy); else ctx.lineTo(pad + px, cy);
+    }
+    ctx.stroke();
+
+    for (const [tx, ty, col, rad] of [
+      [fp.t1, evalFilmicSrgb(fp.t1, fp), "#b87c28", 2.5],
+      [fp.t2, evalFilmicSrgb(fp.t2, fp), "#b87c28", 2.5],
+      [fp.tGrey, evalFilmicSrgb(fp.tGrey, fp), "#f0c47a", 3.5],
+    ]) {
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(pad + tx * iw, pad + (1 - ty) * ih, rad, 0, Math.PI * 2); ctx.fill();
+    }
+    $("filmicDrLbl").textContent = `DR ${fp.dr.toFixed(1)} EV`;
+  }
+
+  /* ---- Composable Color Balance RGB (supports N stacked instances!) ---- */
+  function mat3Mul(A, B) {
+    const out = new Array(9).fill(0);
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        out[r * 3 + c] = A[r * 3] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c];
+      }
+    }
+    return out;
+  }
+
+  function satMat3(sat) {
+    const lr = 0.2126, lg = 0.7152, lb = 0.0722;
+    return [
+      lr * (1 - sat) + sat, lg * (1 - sat),       lb * (1 - sat),
+      lr * (1 - sat),       lg * (1 - sat) + sat, lb * (1 - sat),
+      lr * (1 - sat),       lg * (1 - sat),       lb * (1 - sat) + sat,
+    ];
+  }
+
+  /* Build a real 1056-byte RESCON 4:4:4 pass for 4-way R/G/B Color Balance + Brilliance. */
+  function buildColorBalanceResconPayload(cbInsts) {
+    let any = false;
+    for (const inst of cbInsts) {
+      if (inst.p.shad || inst.p.mid || inst.p.high || inst.p.tint || inst.p.bril) { any = true; break; }
+    }
+    if (!any) return null;
+    const luts = [new Uint8Array(256), new Uint8Array(256), new Uint8Array(256), new Uint8Array(256)];
+    for (let i = 0; i < 256; i++) { luts[0][i] = i; luts[1][i] = i; luts[2][i] = i; luts[3][i] = 255; }
+    for (let ch = 0; ch < 3; ch++) {
+      const wSign = ch === 0 ? 1.0 : (ch === 2 ? -1.0 : 0.0);
+      const tSign = ch === 1 ? 1.0 : -0.5;
+      for (const inst of cbInsts) {
+        const sh = (inst.p.shad || 0) / 100.0;
+        const md = (inst.p.mid  || 0) / 100.0;
+        const hi = (inst.p.high || 0) / 100.0;
+        const gm = (inst.p.tint || 0) / 100.0;
+        const bril = (inst.p.bril || 0) / 100.0;
+        if (!sh && !md && !hi && !gm && !bril) continue;
+        const next = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) {
+          const u = luts[ch][i] / 255.0;
+          const wS = (1 - u) * (1 - u) * Math.min(1, u * 6.0);
+          const wM = 4 * u * (1 - u);
+          const wH = u * u * Math.min(1, (1 - u) * 5.0);
+          const dTint = (sh * wS + md * wM + hi * wH) * wSign * 0.42 + (gm * wM) * tSign * 0.35;
+          const dBril = bril * 0.48 * u * (1 - u) * (1.25 - 0.35 * u);
+          next[i] = Math.max(0, Math.min(255, Math.round((u + dTint + dBril) * 255)));
+        }
+        luts[ch] = next;
+      }
+    }
+    const idMat = [256, 0, 0, 0, 0, 256, 0, 0, 0, 0, 256, 0, 0, 0, 0, 256];
+    return makeRescon4Block(luts[0], luts[1], luts[2], luts[3], idMat);
+  }
+
+  /* ---- K10F v3 Single-Source-of-Truth Compiler (Exact bytes executed by WASM & K10D!) ---- */
+  function buildDct400aPayload(p) {
+    const out = new Uint8Array(580);
+    const dv = new DataView(out.buffer);
+    /* Silicon-verified 0x400A0000 (k10d_dctprobe_s47.bin): LUT_A (+0x100) is the 10-bit Q8
+     * per-frequency gain (256=1.0x), while non-zero LUT_C (+0x200) adds a DC-like bias to F>=0.
+     * Keep LUT_C=0 for clean zero-artifact spectral shaping and sculpt AC frequencies via LUT_A! */
+    const writeBank = (baseOff, tau, radialHp5) => {
+      const strength = Math.max(0, Math.min(1, tau / 64.0));
+      for (let v = 0; v < 8; v++) {
+        for (let u = 0; u < 8; u++) {
+          const i = v * 8 + u;
+          let gain = 256;
+          if (u !== 0 || v !== 0) {
+            const r = Math.hypot(u, v) / 9.9;
+            let atten = 1.0 - strength * (0.25 + 0.70 * r);
+            if (radialHp5) {
+              const rad = Math.hypot(u, v);
+              atten = rad <= 2.6 ? Math.min(1.0, atten * 1.08) : (rad <= 5.4 ? atten * 0.65 : atten * 0.85);
+            }
+            gain = Math.max(24, Math.min(256, Math.round(256 * atten)));
+          }
+          dv.setUint16(baseOff + i * 2, gain, false);
+          dv.setUint16(baseOff + 162 + i * 2, 0, false);
+        }
+      }
+      for (let k = 0; k < 17; k++) {
+        dv.setUint16(baseOff + 128 + k * 2, 256, false);
+      }
+    };
+    writeBank(0, p.tauY, p.hp5);
+    writeBank(290, p.tauC, false);
+    return out;
+  }
+
+  function buildResconPaperPayload(mode) {
+    if (mode === "none") return null;
+    const out = new Uint8Array(1056);
+    const dv = new DataView(out.buffer);
+    for (let ch = 0; ch < 3; ch++) for (let i = 0; i < 256; i++) out[ch * 256 + i] = i;
+    for (let i = 0; i < 256; i++) out[768 + i] = 255;
+    if (mode === "hp5" || mode === "selenium" || mode === "warm_fiber") {
+      for (let i = 0; i < 256; i++) {
+        const u = i / 255.0;
+        const s = Math.max(0, Math.min(1, (u - 0.025) / 0.96));
+        out[i] = Math.max(0, Math.min(255, Math.round((s * s * (3 - 2 * s) * 0.42 + s * 0.58) * 255)));
+      }
+    }
+    if (mode === "selenium") {
+      for (let i = 0; i < 256; i++) { out[256 + i] = Math.min(255, i + 4); out[512 + i] = Math.min(255, i + 3); }
+    } else if (mode === "warm_fiber") {
+      for (let i = 0; i < 256; i++) { out[256 + i] = Math.max(0, i - 7); out[512 + i] = Math.min(255, i + 6); }
+    } else if (mode === "cyanotype") {
+      for (let i = 0; i < 256; i++) { out[i] = Math.round(Math.pow(i / 255.0, 1.12) * 245); out[256 + i] = 152; out[512 + i] = 104; }
+    }
+    const idMat = [256, 0, 0, 0, 0, 256, 0, 0, 0, 0, 256, 0, 0, 0, 0, 256];
+    for (let k = 0; k < 16; k++) dv.setInt16(1024 + k * 2, idMat[k], false);
+    return out;
+  }
+
+  /* Fixed exact BT.601 4-channel RESCON 4:4:4 bridge payloads (1056 B each):
+   *  - YC2RGB: (Y, Cb, Cr, 255) -> (R, G, B, 255)
+   *  - RGB2YC: (R, G, B, any)   -> (Y, Cb, Cr, 255) using LUT3[0..255]=255 for exact +128 bias! */
+  function buildRescon4chFixedBridge(mode) {
+    const out = new Uint8Array(1056);
+    const dv = new DataView(out.buffer);
+    for (let c = 0; c < 3; c++) for (let i = 0; i < 256; i++) out[c * 256 + i] = i;
+    for (let i = 0; i < 256; i++) out[768 + i] = 255; // ch3 always emits 255 for exact hardware bias!
+    const m = mode === "yc2rgb"
+      ? [
+          256,    0,  359, -180,
+          256,  -88, -183,  136,
+          256,  454,    0, -228,
+            0,    0,    0,  256,
+        ]
+      : [
+           77,  150,   29,    0,
+          -43,  -85,  128,  129,
+          128, -107,  -21,  129,
+            0,    0,    0,  256,
+        ];
+    for (let k = 0; k < 16; k++) dv.setInt16(1024 + k * 2, m[k], false);
+    return out;
+  }
+  const RESCON4_YC2RGB = buildRescon4chFixedBridge("yc2rgb");
+  const RESCON4_RGB2YC = buildRescon4chFixedBridge("rgb2yc");
+
+  function clampResconRow18Bit(row, lut256) {
+    /* Real Milbeaut M-4 RESCON has an 18-bit signed accumulator (s=(acc>>8) wraps signed 10-bit
+     * [-512..+511] before clamping to [0..255]). Losslessly scale any row whose worst-case corner
+     * exceeds +/-500 and stretch its 256-entry LUT domain so exported .K10s can never solarize. */
+    const SAFE_LIM = 500;
+    let hi = 128, lo = 128;
+    for (let j = 0; j < 4; j++) {
+      if (row[j] > 0) hi += row[j] * 255;
+      else lo += row[j] * 255;
+    }
+    const peak = Math.max(Math.abs(lo >> 8), Math.abs(hi >> 8));
+    if (peak <= SAFE_LIM) return { row, lut256 };
+    let alpha = SAFE_LIM / peak;
+    let nrow = row.map((v) => Math.round(v * alpha));
+    while (true) {
+      let h2 = 128, l2 = 128;
+      for (let j = 0; j < 4; j++) {
+        if (nrow[j] > 0) h2 += nrow[j] * 255;
+        else l2 += nrow[j] * 255;
+      }
+      if (Math.max(Math.abs(l2 >> 8), Math.abs(h2 >> 8)) <= SAFE_LIM) break;
+      alpha *= 0.99;
+      nrow = row.map((v) => Math.round(v * alpha));
+    }
+    const nlut = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      const src = Math.min(255, Math.max(0, Math.round(i / alpha)));
+      nlut[i] = lut256[src];
+    }
+    return { row: nrow, lut256: nlut };
+  }
+
+  function buildRescon4chKanPayloads(pr) {
+    if (!pr || !pr.kan4_luts_33 || !pr.kan4_mats_q8) return null;
+    const passes = [];
+    for (let p = 0; p < pr.kan4_luts_33.length; p++) {
+      const out = new Uint8Array(1056);
+      const dv = new DataView(out.buffer);
+      const m = pr.kan4_mats_q8[p];
+      for (let c = 0; c < 4; c++) {
+        const l256 = expand33To256(pr.kan4_luts_33[p][c]);
+        const safe = clampResconRow18Bit([m[c * 4], m[c * 4 + 1], m[c * 4 + 2], m[c * 4 + 3]], l256);
+        out.set(safe.lut256, c * 256);
+        for (let j = 0; j < 4; j++) dv.setInt16(1024 + (c * 4 + j) * 2, safe.row[j], false);
+      }
+      passes.push(out);
+    }
+    return passes;
+  }
+
+  function buildResconPresetPayload(pr, standalone = false) {
+    const lut33 = standalone ? (pr && pr.srgb_rescon_lut_33) : (pr && pr.rescon_lut_33);
+    const matQ8 = standalone ? (pr && pr.srgb_rescon_mat_q8) : (pr && pr.rescon_mat_q8);
+    if (!lut33 || !matQ8) return null;
+    const out = new Uint8Array(800);
+    const dv = new DataView(out.buffer);
+    for (let c = 0; c < 3; c++) out.set(expand33To256(lut33[c]), c * 256);
+    for (let k = 0; k < 16; k++) dv.setInt16(768 + k * 2, matQ8[k], false);
+    return out;
+  }
+
+  function drawDctMini(cv, active, tauY, radialHp5) {
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+    const img = ctx.createImageData(8, 8);
+    for (let v = 0; v < 8; v++) {
+      for (let u = 0; u < 8; u++) {
+        let m = 0;
+        if (u > 0 || v > 0) {
+          const r = Math.hypot(u, v);
+          m = radialHp5 ? (r <= 2.6 ? 1.0 : (r <= 5.4 ? 0.36 : 0.82)) : 0.85;
+        }
+        const idx = (v * 8 + u) * 4;
+        if (!active) {
+          img.data[idx] = 36; img.data[idx + 1] = 36; img.data[idx + 2] = 36; img.data[idx + 3] = 255;
+        } else if (u === 0 && v === 0) {
+          img.data[idx] = 110; img.data[idx + 1] = 155; img.data[idx + 2] = 195; img.data[idx + 3] = 255;
+        } else {
+          const t = Math.min(1, (tauY * m) / 36.0);
+          img.data[idx] = Math.round(45 + 195 * t);
+          img.data[idx + 1] = Math.round(135 * (1 - Math.abs(t - 0.45)));
+          img.data[idx + 2] = Math.round(150 * (1 - t));
+          img.data[idx + 3] = 255;
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  /* Compile active Darktable stack into the EXACT big-endian K10F v3 binary that BOTH
+   * prime_isp.wasm and K10D camera firmware execute. Zero side-channels, zero preview drift! */
+  function compileK10Recipe(isBaseline = false) {
+    const gamma = db.lut_gamma || 2.2;
+    const wbR = parseInt($("slWbR").value, 10);
+    const wbB = parseInt($("slWbB").value, 10);
+    const exposureQ8 = Math.round(256 * Math.pow(2.0, parseInt($("slExp").value, 10) / 10.0));
+    const obPed = 0;
+    const useOb = false;
+
+    const cbInsts = isBaseline ? [] : pipeInstances.filter((x) => x.type === "cbrgb" && x.on);
+    const activeFilms = isBaseline ? [] : pipeInstances.filter((x) => x.type === "film" && x.on);
+    const firstBurstFilm = activeFilms[0] || null;
+    const burstPreset = firstBurstFilm ? findPresetById(firstBurstFilm.p.presetId) : null;
+    const filmicOn = !isBaseline && filmicPower;
+
+    // Color stocks using 4-channel RESCON 4:4:4 KAN keep B2Y Stock Natural (works identically with Filmic ON/OFF)
+    const burstUsesKan4 = Boolean(burstPreset && burstPreset.kan4_luts_33);
+    const b2ySrc = (burstPreset && !filmicOn && !burstUsesKan4) ? burstPreset : db.presets[0];
+    const BW_TAGS = ["", "Y8", "O21", "R25", "G11", "B47"];
+    const activeBwFilter = activeFilms.reduce((acc, x) => ((x.p.bwFilter | 0) > 0 ? (x.p.bwFilter | 0) : acc), 0);
+    const basePrName = isBaseline ? "K10D Baseline"
+      : (activeFilms.length ? findPresetById(activeFilms[0].p.presetId).name : (activePreset || db.presets[0]).name);
+    const prName = (activeBwFilter >= 1 && activeBwFilter <= 5) ? `${basePrName} ${BW_TAGS[activeBwFilter]}` : basePrName;
+
+    // 1. Build real 20,732-byte Milbeaut M-4 B2Y register block
+    const B2Y_SZ = 18 + 18 + 216 + 4096 + 4096 + 12288;
+    const b2yBlk = new Uint8Array(B2Y_SZ);
+    const b2yDv = new DataView(b2yBlk.buffer);
+    let bo = 0;
+
+    // M1 (0x40100402): stock CCM composed with Color Balance RGB chroma/saturation/vibrance
+    // OR Darkroom B&W Optical Contrast Filter Wheel (exact K10D firmware Q8 weights)
+    const BW_FILTERS_Q8 = [
+      null,
+      [123, 113,  20], // 1: Yellow #8  (48R / 44G /  8B)
+      [166,  77,  13], // 2: Orange #21 (65R / 30G /  5B)
+      [200,  51,   5], // 3: Red #25    (78R / 20G /  2B)
+      [ 46, 174,  36], // 4: Green #11  (18R / 68G / 14B)
+      [ 20,  92, 144], // 5: Blue #47   ( 8R / 36G / 56B)
+    ];
+    if (activeBwFilter >= 1 && activeBwFilter <= 5) {
+      const w = BW_FILTERS_Q8[activeBwFilter];
+      for (let row = 0; row < 3; row++) {
+        b2yDv.setUint16(bo, w[0] & 0x0fff, false); bo += 2;
+        b2yDv.setUint16(bo, w[1] & 0x0fff, false); bo += 2;
+        b2yDv.setUint16(bo, w[2] & 0x0fff, false); bo += 2;
+      }
+    } else {
+      let m1Float = b2ySrc.m1_q8.map((v) => v / 256.0);
+      for (const inst of cbInsts) {
+        const satMult = Math.max(0.0, (1.0 + (inst.p.chr || 0) / 100.0) * (1.0 + (inst.p.sat || 0) / 100.0) * (1.0 + (inst.p.vib || 0) * 0.65 / 100.0));
+        if (Math.abs(satMult - 1.0) > 0.005) m1Float = mat3Mul(satMat3(satMult), m1Float);
+      }
+      for (let k = 0; k < 9; k++) {
+        const q8 = Math.max(-2047, Math.min(2047, Math.round(m1Float[k] * 256.0)));
+        b2yDv.setUint16(bo, q8 & 0x0fff, false); bo += 2;
+      }
+    }
+
+    // M2 (0x40100B02): BT.601 / monochrome RGB->YCbCr matrix
+    const m2Src = b2ySrc.m2_q8;
+    for (let k = 0; k < 9; k++) {
+      b2yDv.setUint16(bo, m2Src[k] & 0x01ff, false); bo += 2;
+    }
+
+    // Reserved 216-byte MCAS region (identity; QEMU/WASM color sits in B2Y CCM + Dual-RESCON)
+    for (let s = 0; s < 12; s++) {
+      for (let k = 0; k < 9; k++) {
+        const q10 = (k === 0 || k === 4 || k === 8) ? 1024 : 0;
+        b2yDv.setUint16(bo, q10 & 0x3ffc, false); bo += 2;
+      }
+    }
+
+    // 0xB000 HN-LUT (4096 B), 0xC000 shared tone LUT (4096 B), 0xD000-F000 mirror (12288 B)
+    let hnEn = false;
+    if (filmicOn) {
+      const { lut: filmicLut, hn, fp } = buildFilmicTables();
+      b2yBlk.set(hn, bo); bo += 4096;
+      hnEn = fp.desat > 0.001;
+      b2yBlk.set(filmicLut, bo); bo += 4096;
+      for (let ch = 0; ch < 3; ch++) { b2yBlk.set(filmicLut, bo); bo += 4096; }
+    } else {
+      b2yBlk.fill(128, bo, bo + 4096); bo += 4096;
+      const knots = b2ySrc.luts_129 || b2ySrc.luts_65;
+      const sharedLut = knots ? expandPerceptual129To4096(knots[1], gamma) : SRGB_4096;
+      b2yBlk.set(sharedLut, bo); bo += 4096;
+      for (let ch = 0; ch < 3; ch++) { b2yBlk.set(sharedLut, bo); bo += 4096; }
+    }
+
+    // 2. Build ordered post-B2Y op list (100% real K10D hardware + firmware kernels)
+    const ops = [];
+    const trace = ["B2Y"];
+    if (cbInsts.length) trace.push(`CB-RGB×${cbInsts.length}`);
+    if (filmicOn) {
+      trace.push("Filmic-1D(0xC000+B000)");
+    }
+
+    if (!isBaseline) {
+      const cbRescon = buildColorBalanceResconPayload(cbInsts);
+      if (cbRescon) {
+        ops.push({ opcode: K10_OP_RESCON_UP444,   flags: 0, p0: 0, p1: 0, p2: 0, payload: null });
+        ops.push({ opcode: K10_OP_RESCON_444_MAT, flags: 0, p0: 0, p1: 0, p2: 0, payload: RESCON4_YC2RGB });
+        ops.push({ opcode: K10_OP_RESCON_444_MAT, flags: 0, p0: 0, p1: 0, p2: 0, payload: cbRescon });
+        ops.push({ opcode: K10_OP_RESCON_444_MAT, flags: 0, p0: 0, p1: 0, p2: 0, payload: RESCON4_RGB2YC });
+        ops.push({ opcode: K10_OP_RESCON_DN422,   flags: 0, p0: 0, p1: 0, p2: 0, payload: null });
+      }
+      for (const inst of pipeInstances) {
+        if (!inst.on) continue;
+        if (inst.type === "film") {
+          const pr = findPresetById(inst.p.presetId);
+          const kanPasses = buildRescon4chKanPayloads(pr);
+          if (kanPasses) {
+            ops.push({ opcode: K10_OP_RESCON_UP444,   flags: 0, p0: 0, p1: 0, p2: 0, payload: null });
+            ops.push({ opcode: K10_OP_RESCON_444_MAT, flags: 0, p0: 0, p1: 0, p2: 0, payload: RESCON4_YC2RGB });
+            if (kanPasses.length >= 4 && (kanPasses.length % 2) === 0) {
+              const packed = new Uint8Array(kanPasses.length * 1056);
+              for (let k = 0; k < kanPasses.length; k++) packed.set(kanPasses[k], k * 1056);
+              ops.push({ opcode: K10_OP_RESCON_BOOST_444, flags: 0, p0: 0, p1: 0, p2: 0, payload: packed });
+              trace.push(`Dual-RESCON-W${kanPasses.length * 2}(${pr.name.split(" ")[0]})`);
+            } else {
+              for (const kp of kanPasses) {
+                ops.push({ opcode: K10_OP_RESCON_444_MAT, flags: 0, p0: 0, p1: 0, p2: 0, payload: kp });
+              }
+              trace.push(`4ch-RESCON-KAN(${pr.name.split(" ")[0]})`);
+            }
+            ops.push({ opcode: K10_OP_RESCON_444_MAT, flags: 0, p0: 0, p1: 0, p2: 0, payload: RESCON4_RGB2YC });
+            ops.push({ opcode: K10_OP_RESCON_DN422,   flags: 0, p0: 0, p1: 0, p2: 0, payload: null });
+          }
+          if (inst.p.monoLock) {
+            ops.push({ opcode: K10_OP_MONO_LOCK, flags: 0, p0: 0, p1: 0, p2: 0, payload: null });
+            trace.push("Mono");
+          }
+        } else if (inst.type === "paper") {
+          if (inst.p.resconC > 0) {
+            ops.push({ opcode: K10_OP_RESCON_CHROMA, flags: 0, p0: inst.p.resconC, p1: 0, p2: 0, payload: null });
+            trace.push(`RESCON-C(L${inst.p.resconC})`);
+          }
+          const pp = buildResconPaperPayload(inst.p.paper);
+          if (pp) {
+            ops.push({ opcode: K10_OP_RESCON_UP444,   flags: 0, p0: 0, p1: 0, p2: 0, payload: null });
+            ops.push({ opcode: K10_OP_RESCON_444_MAT, flags: 0, p0: 0, p1: 0, p2: 0, payload: pp });
+            ops.push({ opcode: K10_OP_RESCON_DN422,   flags: 0, p0: 0, p1: 0, p2: 0, payload: null });
+            trace.push(`Paper(${inst.p.paper})`);
+          }
+        } else if (inst.type === "haze") {
+          if (inst.p.strength > 0) {
+            ops.push({ opcode: K10_OP_DEHAZE, flags: 0, p0: inst.p.strength, p1: inst.p.distance || 60, p2: 0, payload: null });
+            trace.push(`Dehaze(${inst.p.strength}%)`);
+          }
+        } else if (inst.type === "dct") {
+          if (inst.p.dctY || inst.p.dctC) {
+            const fl = (inst.p.dctY ? 1 : 0) | (inst.p.dctC ? 2 : 0);
+            ops.push({
+              opcode: K10_OP_DCT400A, flags: fl,
+              p0: inst.p.passes, p1: Math.min(4, inst.p.passes), p2: 0,
+              payload: buildDct400aPayload(inst.p),
+            });
+            trace.push(`0x400A(${inst.p.passes}p)`);
+          }
+        } else if (inst.type === "grain") {
+          if (inst.p.amt > 0) {
+            ops.push({ opcode: K10_OP_GRAIN, flags: 0, p0: inst.p.amt, p1: 0, p2: inst.uid & 0xffff, payload: null });
+            trace.push(`Grain(${inst.p.amt})`);
+          }
+        } else if (inst.type === "lens") {
+          if (inst.p.vig > 0) {
+            ops.push({ opcode: K10_OP_VIGNETTE, flags: 0, p0: inst.p.vig, p1: 0, p2: 0, payload: null });
+            trace.push(`Vig(${inst.p.vig})`);
+          }
+          if ((inst.p.desq | 0) > 0) {
+            ops.push({ opcode: K10_OP_DESQUEEZE, flags: 0, p0: inst.p.desq | 0, p1: 0, p2: 0, payload: null });
+            trace.push(`Desq(${["", "1.33x", "1.50x", "1.80x", "2.00x"][inst.p.desq | 0] || ""})`);
+          }
+          if (inst.p.quartz) {
+            const ymd = parseInt(String(inst.p.date).replace(/\D/g, ""), 10) || 261225;
+            ops.push({ opcode: K10_OP_QUARTZ_DATE, flags: 0, p0: 0, p1: 0, p2: 0, inlineOff: ymd, payload: null });
+            trace.push("Quartz");
+          }
+        }
+      }
+    }
+
+    // 3. Serialize single-source-of-truth K10F v3 binary
+    const b2yOff = 64;
+    const opsOff = b2yOff + B2Y_SZ;
+    const payloadBase = opsOff + ops.length * 16;
+    let payloadBytes = 0;
+    for (const op of ops) if (op.payload) payloadBytes += op.payload.byteLength;
+
+    const totalLen = payloadBase + payloadBytes;
+    const out = new Uint8Array(totalLen);
+    const dv = new DataView(out.buffer);
+
+    let hdrFlags = K10_HDR_GMACTL_SHARED;
+    if (useOb) hdrFlags |= K10_HDR_OB_PEDESTAL;
+    if (hnEn) hdrFlags |= K10_HDR_HN_B000;
+
+    out[0] = 0x4b; out[1] = 0x31; out[2] = 0x30; out[3] = 0x46; // "K10F"
+    dv.setUint16(4, 3, false);                // version 3 (bytecode op-list)
+    dv.setUint16(6, hdrFlags, false);
+    dv.setUint16(8, wbR, false);
+    dv.setUint16(10, wbB, false);
+    dv.setUint16(12, exposureQ8, false);
+    dv.setUint16(14, obPed, false);
+    dv.setUint16(16, ops.length, false);
+    dv.setUint16(18, 0, false);
+    dv.setUint32(20, b2yOff, false);
+    dv.setUint32(24, opsOff, false);
+    dv.setUint32(28, payloadBase, false);
+    out.set(new TextEncoder().encode((prName || "RECIPE").slice(0, 31)), 32);
+
+    out.set(b2yBlk, b2yOff);
+
+    let curPay = payloadBase;
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      const eo = opsOff + i * 16;
+      out[eo] = op.opcode;
+      out[eo + 1] = op.flags || 0;
+      dv.setUint16(eo + 2, op.p0 || 0, false);
+      dv.setUint16(eo + 4, op.p1 || 0, false);
+      dv.setUint16(eo + 6, op.p2 || 0, false);
+      if (op.payload) {
+        dv.setUint32(eo + 8, curPay, false);
+        dv.setUint32(eo + 12, op.payload.byteLength, false);
+        out.set(op.payload, curPay);
+        curPay += op.payload.byteLength;
+      } else {
+        dv.setUint32(eo + 8, op.inlineOff || 0, false);
+        dv.setUint32(eo + 12, 0, false);
+      }
+    }
+
+    return { bytes: out, trace, opCount: ops.length };
+  }
+
+  function execK10Bytes(bytes) {
+    const p = new Int32Array(wasm.memory.buffer, wasm.prime_get_params(), 21);
+    p[1] = imgW; p[2] = imgH; p[3] = imgXPar; p[4] = imgYPar;
+    new Uint8Array(wasm.memory.buffer, wasm.prime_get_k10_buf(), bytes.byteLength).set(bytes);
+    const rc = wasm.prime_isp_exec_k10(bytes.byteLength);
+    if (rc !== 0) throw new Error(`prime_isp_exec_k10 failed (rc=${rc})`);
+    return new Uint8ClampedArray(new Uint8Array(wasm.memory.buffer, wasm.prime_get_rgba_buf(), imgW * imgH * 4));
+  }
+
+  function runStockBaseline() {
+    const { bytes } = compileK10Recipe(true);
+    baseRgbaCache = execK10Bytes(bytes);
+  }
+
+  /* ---- Master Single-Source-of-Truth Pipeline Execution (Compiles .K10 -> Runs .K10!) ---- */
+  function renderPipeline(rebuildBase = false) {
+    if (!wasm || !db) return;
+    if (rebuildBase || !baseRgbaCache || baseRgbaCache.length !== imgW * imgH * 4) {
+      runStockBaseline();
+    }
+
+    const t0 = performance.now();
+    const compiled = compileK10Recipe(false);
+    lastCompiledK10 = compiled.bytes;
+    lastK10Trace = compiled.trace;
+    lastK10OpCount = compiled.opCount;
+
+    activeRgbaCache = execK10Bytes(compiled.bytes);
+    const dt = performance.now() - t0;
+
+    compositeViewport();
+    drawHistogram();
+    const fpNow = computeFilmicParams();
+    drawFilmicGraph(fpNow, fpNow.hnStart);
+    const activeFilms = pipeInstances.filter((x) => x.type === "film" && x.on);
+    updateStatus(dt, compiled, activeFilms);
+  }
+
+  function fitCanvasToViewport() {
+    const cv = $("viewCanvas");
+    const vp = cv && cv.closest(".viewport");
+    if (!cv || !vp || !imgW || !imgH) return;
+    const vw = Math.max(160, vp.clientWidth - 28);
+    const vh = Math.max(120, vp.clientHeight - 28);
+    const scale = Math.min(vw / imgW, vh / imgH);
+    cv.style.width  = Math.max(1, Math.round(imgW * scale)) + "px";
+    cv.style.height = Math.max(1, Math.round(imgH * scale)) + "px";
+  }
+
+  function compositeViewport() {
+    const cv = $("viewCanvas");
+    if (cv.width !== imgW || cv.height !== imgH) { cv.width = imgW; cv.height = imgH; }
+    fitCanvasToViewport();
+    const ctx = cv.getContext("2d");
+    const out = new Uint8ClampedArray(activeRgbaCache);
+    if (splitWipe && baseRgbaCache && baseRgbaCache.length === out.length) {
+      const splitX = Math.round(imgW * wipeFrac);
+      for (let y = 0; y < imgH; y++) {
+        const rowOff = y * imgW * 4;
+        out.set(baseRgbaCache.subarray(rowOff, rowOff + splitX * 4), rowOff);
+      }
+      $("wipeLine").style.display = "block";
+      $("wipeLine").style.left = (wipeFrac * 100).toFixed(2) + "%";
+      $("tagLeft").style.display = "block";
+    } else {
+      $("wipeLine").style.display = "none";
+      $("tagLeft").style.display = "none";
+    }
+    ctx.putImageData(new ImageData(out, imgW, imgH), 0, 0);
+  }
+
+  function drawHistogram() {
+    const cv = $("histCanvas");
+    const ctx = cv.getContext("2d");
+    const W = cv.width, H = cv.height;
+    ctx.fillStyle = "#131313";
+    ctx.fillRect(0, 0, W, H);
+    if (histHoverZone) {
+      ctx.fillStyle = "rgba(255,255,255,0.07)";
+      if (histHoverZone === "black") ctx.fillRect(0, 0, W * 0.25, H);
+      else if (histHoverZone === "exp") ctx.fillRect(W * 0.25, 0, W * 0.50, H);
+      else if (histHoverZone === "white") ctx.fillRect(W * 0.75, 0, W * 0.25, H);
+    }
+    ctx.strokeStyle = "#222222"; ctx.lineWidth = 1;
+    for (let k = 1; k < 4; k++) { const x = Math.round((k / 4) * W) + 0.5; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+    for (let k = 1; k < 3; k++) { const y = Math.round((k / 3) * H) + 0.5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+    const hist = new Uint32Array(wasm.memory.buffer, wasm.prime_get_hist_buf(), 4 * 256);
+    let maxV = 1;
+    for (let i = 4; i < 252; i++) maxV = Math.max(maxV, hist[i], hist[256 + i], hist[512 + i], hist[768 + i]);
+    const cols = ["rgba(215,215,215,0.28)", "rgba(220,76,76,0.48)", "rgba(74,186,115,0.45)", "rgba(78,142,224,0.48)"];
+    const strokes = ["rgba(225,225,225,0.55)", "rgba(235,95,95,0.8)", "rgba(95,205,135,0.75)", "rgba(105,165,240,0.8)"];
+    for (let ch = 0; ch < 4; ch++) {
+      ctx.beginPath(); ctx.moveTo(0, H);
+      for (let i = 0; i < 256; i++) {
+        ctx.lineTo((i / 255) * W, H - Math.min(1, hist[ch * 256 + i] / maxV) * (H - 5));
+      }
+      ctx.lineTo(W, H); ctx.closePath();
+      ctx.fillStyle = cols[ch]; ctx.fill();
+      ctx.strokeStyle = strokes[ch]; ctx.lineWidth = 1; ctx.stroke();
+    }
+  }
+
+  function updateStatus(dtMs, compiled, activeFilms) {
+    const { trace, bytes, opCount } = compiled;
+    const msTxt = dtMs >= 0.1 ? ` · ${dtMs.toFixed(1)} ms` : "";
+    const kbTxt = `${(bytes.byteLength / 1024).toFixed(1)} KB`;
+    $("hdrMeta").textContent = `${imgName} · ${imgW}×${imgH}${msTxt} · K10F v3 (${kbTxt}, ${opCount} ops)`;
+    const pr = activeFilms.length ? findPresetById(activeFilms[0].p.presetId) : (activePreset || db.presets[0]);
+
+    const BW_TAGS = ["", "Y8", "O21", "R25", "G11", "B47"];
+    const bwIdx = activeFilms.reduce((acc, x) => ((x.p.bwFilter | 0) > 0 ? (x.p.bwFilter | 0) : acc), 0);
+    const baseTitle = activeFilms.length > 1
+      ? activeFilms.map((x) => findPresetById(x.p.presetId).name).join(" + ")
+      : pr.name;
+    const title = (bwIdx >= 1 && bwIdx <= 5) ? `${baseTitle} [${BW_TAGS[bwIdx]}]` : baseTitle;
+    $("tagRight").textContent = title || "custom";
+    $("botStock").textContent = title || "Custom";
+    const errVal = pr.rmse_hw ?? 0;
+    $("botEngine").textContent = `K10F v3 · Milbeaut M-4 HW (B2Y + Dual-RESCON) · Δ ${errVal} / 255`;
+    $("exportModeTag").textContent = `K10F v3 · ${kbTxt}`;
+    const fnameBase = (bwIdx >= 1 && bwIdx <= 5) ? `${pr.name.replace(/[^A-Za-z0-9]/g, "").slice(0, 5)}${BW_TAGS[bwIdx]}` : pr.name;
+    $("exportTarget").textContent = `C:\\RECIPES\\${fat83Name(fnameBase, "K10")}`;
+
+    $("hwDump").innerHTML =
+      `<b>K10F v3 binary (${kbTxt}, ${opCount} ops):</b> ${trace.join(" → ")}<br>` +
+      `<b>0x40100140 WB:</b> R=0x${parseInt($("slWbR").value, 10).toString(16)} B=0x${parseInt($("slWbB").value, 10).toString(16)} · YCbCr 4:2:2<br>` +
+      `<b>accuracy:</b> Milbeaut M-4 HW (B2Y + Dual-RESCON) Δ=${pr.rmse_hw ?? "-"} / 255<br>` +
+      `<b>source:</b> ${pr.source || "Custom"}`;
+  }
+
+  /* ---- Dynamic Multi-Instance Stack Renderer ---- */
+  function makeBauhausHTML(inst, key, label, min, max, val, fmtFn, defVal) {
+    const pct = ((val - min) / Math.max(1e-6, max - min)) * 100;
+    return (
+      `<div class="bauhaus" data-inst="${inst.uid}" data-key="${key}" data-default="${defVal}">` +
+        `<div class="bauhaus-fill" style="width:${pct.toFixed(1)}%"></div>` +
+        `<span class="bauhaus-lbl">${label}</span>` +
+        `<span class="bauhaus-val">${fmtFn(val)}</span>` +
+        `<input type="range" min="${min}" max="${max}" value="${val}" step="1" data-inst="${inst.uid}" data-key="${key}" />` +
+      `</div>`
+    );
+  }
+
+  function formatInstVal(type, key, v) {
+    if (key === "vib" || key === "chr" || key === "sat" || key === "bril") return `${v > 0 ? "+" : ""}${v}%`;
+    if (key === "strength" || key === "distance") return `${v}%`;
+    if (key === "shad" || key === "mid" || key === "high" || key === "tint") return `${v > 0 ? "+" : ""}${v}`;
+    if (key === "resconC") return v ? `L${v}` : "off";
+    return String(v);
+  }
+
+  function buildInstanceBodyHTML(inst) {
+    const p = inst.p;
+    if (inst.type === "haze") {
+      return (
+        makeBauhausHTML(inst, "strength", "strength", 0, 100, p.strength || 0, (v) => formatInstVal("haze", "strength", v), 0) +
+        makeBauhausHTML(inst, "distance", "distance", 10, 100, p.distance || 60, (v) => formatInstVal("haze", "distance", v), 60)
+      );
+    }
+    if (inst.type === "cbrgb") {
+      return (
+        `<div style="display:flex;gap:4px;margin-bottom:2px;">` +
+          `<button type="button" class="auto-pill" style="flex:1;padding:3px 6px;" data-act="cbrgb_colorful" data-uid="${inst.uid}">basic colorful (+15% / +8% bril)</button>` +
+        `</div>` +
+        makeBauhausHTML(inst, "vib",  "global vibrance",   -50, 80, p.vib  || 0, (v) => formatInstVal("cbrgb", "vib",  v), 0) +
+        makeBauhausHTML(inst, "chr",  "global chroma",     -60, 60, p.chr  || 0, (v) => formatInstVal("cbrgb", "chr",  v), 0) +
+        makeBauhausHTML(inst, "sat",  "global saturation", -50, 80, p.sat  || 0, (v) => formatInstVal("cbrgb", "sat",  v), 0) +
+        makeBauhausHTML(inst, "bril", "global brilliance", -50, 50, p.bril || 0, (v) => formatInstVal("cbrgb", "bril", v), 0) +
+        makeBauhausHTML(inst, "shad", "shadows warmth",    -30, 30, p.shad || 0, (v) => formatInstVal("cbrgb", "shad", v), 0) +
+        makeBauhausHTML(inst, "mid",  "midtones warmth",   -30, 30, p.mid  || 0, (v) => formatInstVal("cbrgb", "mid",  v), 0) +
+        makeBauhausHTML(inst, "high", "highlights warmth", -30, 30, p.high || 0, (v) => formatInstVal("cbrgb", "high", v), 0) +
+        makeBauhausHTML(inst, "tint", "green ↔ magenta",   -30, 30, p.tint || 0, (v) => formatInstVal("cbrgb", "tint", v), 0)
+      );
+    }
+    if (inst.type === "film") {
+      const allOpts = db.presets.map((pr) =>
+        `<option value="${pr.id}"${pr.id === p.presetId ? " selected" : ""}>${pr.name}</option>`
+      ).join("");
+      return (
+        `<div class="dt-field"><label>film stock</label><select data-inst="${inst.uid}" data-key="presetId">${allOpts}</select></div>` +
+        `<div class="dt-field"><label>B&W optical filter</label><select data-inst="${inst.uid}" data-key="bwFilter">` +
+          `<option value="0"${(p.bwFilter | 0) === 0 ? " selected" : ""}>Off (Color / Stock default)</option>` +
+          `<option value="1"${(p.bwFilter | 0) === 1 ? " selected" : ""}>Yellow #8 (48R / 44G / 8B)</option>` +
+          `<option value="2"${(p.bwFilter | 0) === 2 ? " selected" : ""}>Orange #21 (65R / 30G / 5B)</option>` +
+          `<option value="3"${(p.bwFilter | 0) === 3 ? " selected" : ""}>Red #25 Black Sky (78R / 20G / 2B)</option>` +
+          `<option value="4"${(p.bwFilter | 0) === 4 ? " selected" : ""}>Green #11 Foliage (18R / 68G / 14B)</option>` +
+          `<option value="5"${(p.bwFilter | 0) === 5 ? " selected" : ""}>Blue #47 Ortho (8R / 36G / 56B)</option>` +
+        `</select></div>` +
+        `<label class="dt-check"><input type="checkbox" data-inst="${inst.uid}" data-key="monoLock"${p.monoLock ? " checked" : ""} /> monochrome channel lock (Cb=Cr=128)</label>`
+      );
+    }
+    if (inst.type === "paper") {
+      const opts = [["none", "none (neutral)"], ["hp5", "pushed HP5+ S-curve"], ["selenium", "selenium-toned silver"],
+                    ["warm_fiber", "warm fiber paper"], ["cyanotype", "prussian cyanotype"]]
+        .map(([v, l]) => `<option value="${v}"${p.paper === v ? " selected" : ""}>${l}</option>`).join("");
+      return (
+        `<div class="dt-field"><label>paper print</label><select data-inst="${inst.uid}" data-key="paper">${opts}</select></div>` +
+        makeBauhausHTML(inst, "resconC", "chroma smooth", 0, 4, p.resconC, (v) => formatInstVal("paper", "resconC", v), 0)
+      );
+    }
+    if (inst.type === "dct") {
+      return (
+        `<label class="dt-check"><input type="checkbox" data-inst="${inst.uid}" data-key="dctY"${p.dctY ? " checked" : ""} /> luma 8x8 DCT grain shaper</label>` +
+        `<label class="dt-check"><input type="checkbox" data-inst="${inst.uid}" data-key="hp5"${p.hp5 ? " checked" : ""} /> isotropic radial HP5 mask (preserve 2px grain)</label>` +
+        makeBauhausHTML(inst, "tauY", "luma threshold", 2, 40, p.tauY, String, 16) +
+        `<div class="dt-field"><label>cycle-spin</label><select data-inst="${inst.uid}" data-key="passes">` +
+          `<option value="1"${p.passes === 1 ? " selected" : ""}>1-pass (fastest)</option>` +
+          `<option value="4"${p.passes === 4 ? " selected" : ""}>4-pass (recommended)</option>` +
+          `<option value="16"${p.passes === 16 ? " selected" : ""}>16-pass (max quality)</option>` +
+        `</select></div>` +
+        `<label class="dt-check"><input type="checkbox" data-inst="${inst.uid}" data-key="dctC"${p.dctC ? " checked" : ""} /> chroma flat DCT crush</label>` +
+        makeBauhausHTML(inst, "tauC", "chroma threshold", 4, 50, p.tauC, String, 24) +
+        `<div class="dct-row"><canvas class="dct-mini-cv" width="8" height="8" data-dctcv="${inst.uid}"></canvas>` +
+        `<div class="dct-caption">Live 8x8 <b>LUT_C</b> frequency mask.</div></div>`
+      );
+    }
+    if (inst.type === "grain") {
+      return makeBauhausHTML(inst, "amt", "strength", 0, 64, p.amt, String, 12);
+    }
+    if (inst.type === "lens") {
+      return (
+        makeBauhausHTML(inst, "vig", "vignette (r² optical)", 0, 200, p.vig, String, 0) +
+        `<div class="dt-field"><label>anamorphic desq</label><select data-inst="${inst.uid}" data-key="desq">` +
+          `<option value="0"${(p.desq | 0) === 0 ? " selected" : ""}>1.00x (Off)</option>` +
+          `<option value="1"${(p.desq | 0) === 1 ? " selected" : ""}>1.33x Anamorphic</option>` +
+          `<option value="2"${(p.desq | 0) === 2 ? " selected" : ""}>1.50x Anamorphic</option>` +
+          `<option value="3"${(p.desq | 0) === 3 ? " selected" : ""}>1.80x Anamorphic</option>` +
+          `<option value="4"${(p.desq | 0) === 4 ? " selected" : ""}>2.00x Cinema Scope</option>` +
+        `</select></div>` +
+        `<label class="dt-check"><input type="checkbox" data-inst="${inst.uid}" data-key="quartz"${p.quartz ? " checked" : ""} /> 90s quartz date back LED imprint</label>` +
+        `<div class="dt-field"><label>date (YYMMDD)</label><input type="text" maxlength="6" value="${p.date}" data-inst="${inst.uid}" data-key="date" /></div>`
+      );
+    }
+    return "";
+  }
+
+  function renderDynStack() {
+    const host = $("dynStack");
+    const counts = {};
+    for (const inst of pipeInstances) counts[inst.type] = (counts[inst.type] || 0) + 1;
+    const seen = {};
+
+    host.innerHTML = "";
+    pipeInstances.forEach((inst, idx) => {
+      const meta = MOD_META[inst.type];
+      seen[inst.type] = (seen[inst.type] || 0) + 1;
+      const numBadge = counts[inst.type] > 1 ? `<span class="mod-inst-num">#${seen[inst.type]}</span>` : "";
+      const tagTxt = inst.type === "film" ? "HW B2Y" : meta.tag;
+
+      const card = document.createElement("div");
+      card.className = "dt-mod" + (inst.collapsed ? " collapsed" : "") + (!inst.on ? " bypassed" : "");
+      card.dataset.group = meta.group;
+      card.dataset.uid = String(inst.uid);
+
+      const canDel = counts[inst.type] > 1;
+      card.innerHTML =
+        `<div class="dt-mod-hdr">` +
+          `<div class="mod-hdr-l">` +
+            `<button class="pwr-btn${inst.on ? " on" : ""}" data-act="pwr" data-uid="${inst.uid}" title="Toggle module">⏻</button>` +
+            `<span class="mod-name">${meta.name}${numBadge}</span>` +
+          `</div>` +
+          `<div class="mod-hdr-r">` +
+            `<span class="mod-tag">${tagTxt}</span>` +
+            `<button class="icon-btn" data-act="up" data-uid="${inst.uid}" title="Move earlier in pipeline"${idx === 0 ? " disabled style='opacity:0.3'" : ""}>↑</button>` +
+            `<button class="icon-btn" data-act="dn" data-uid="${inst.uid}" title="Move later in pipeline"${idx === pipeInstances.length - 1 ? " disabled style='opacity:0.3'" : ""}>↓</button>` +
+            `<button class="icon-btn" data-act="dup" data-uid="${inst.uid}" title="New instance (duplicate)">⧉</button>` +
+            `<button class="icon-btn" data-act="rst" data-uid="${inst.uid}" title="Reset instance">↺</button>` +
+            (canDel ? `<button class="icon-btn del" data-act="del" data-uid="${inst.uid}" title="Remove instance">×</button>` : "") +
+            `<span class="chev">${inst.collapsed ? "▸" : "▾"}</span>` +
+          `</div>` +
+        `</div>` +
+        `<div class="dt-mod-body">${buildInstanceBodyHTML(inst)}</div>`;
+
+      host.appendChild(card);
+
+      if (inst.type === "dct") {
+        drawDctMini(card.querySelector(`[data-dctcv="${inst.uid}"]`), inst.on && inst.p.dctY, inst.p.tauY, inst.p.hp5);
+      }
+    });
+
+    applyModGroupFilter();
+  }
+
+  function bindDynStackEvents() {
+    const host = $("dynStack");
+
+    host.addEventListener("click", (e) => {
+      const actBtn = e.target.closest("[data-act]");
+      if (actBtn) {
+        e.stopPropagation();
+        const uid = parseInt(actBtn.dataset.uid, 10);
+        const idx = pipeInstances.findIndex((x) => x.uid === uid);
+        if (idx < 0) return;
+        const inst = pipeInstances[idx];
+        const act = actBtn.dataset.act;
+        if (act === "pwr") {
+          inst.on = !inst.on;
+          if (inst.on) {
+            if (inst.type === "haze"  && inst.p.strength === 0) inst.p.strength = 35;
+            if (inst.type === "grain" && inst.p.amt === 0) inst.p.amt = 14;
+            if (inst.type === "lens"  && inst.p.vig === 0 && !(inst.p.desq | 0) && !inst.p.quartz) inst.p.vig = 90;
+            inst.collapsed = false;
+          }
+        } else if (act === "cbrgb_colorful") {
+          inst.on = true;
+          inst.p.vib = 15; inst.p.chr = 15; inst.p.sat = 15; inst.p.bril = 8;
+          inst.collapsed = false;
+        } else if (act === "up" && idx > 0) {
+          [pipeInstances[idx - 1], pipeInstances[idx]] = [pipeInstances[idx], pipeInstances[idx - 1]];
+        } else if (act === "dn" && idx < pipeInstances.length - 1) {
+          [pipeInstances[idx + 1], pipeInstances[idx]] = [pipeInstances[idx], pipeInstances[idx + 1]];
+        } else if (act === "dup") {
+          const clone = createInstance(inst.type, { on: true, collapsed: false, p: { ...inst.p } });
+          if (clone.type === "grain" && clone.p.amt === 0) clone.p.amt = 10;
+          pipeInstances.splice(idx + 1, 0, clone);
+        } else if (act === "rst") {
+          inst.p = defaultParams(inst.type);
+          inst.on = false;
+        } else if (act === "del") {
+          pipeInstances.splice(idx, 1);
+        }
+        renderDynStack();
+        renderPresetList();
+        renderPipeline(false);
+        return;
+      }
+
+      const hdr = e.target.closest(".dt-mod-hdr");
+      if (hdr) {
+        const card = hdr.closest(".dt-mod");
+        const uid = parseInt(card.dataset.uid, 10);
+        const inst = pipeInstances.find((x) => x.uid === uid);
+        if (inst) {
+          inst.collapsed = !inst.collapsed;
+          card.classList.toggle("collapsed", inst.collapsed);
+          const ch = hdr.querySelector(".chev");
+          if (ch) ch.textContent = inst.collapsed ? "▸" : "▾";
+        }
+      }
+    });
+
+    host.addEventListener("input", (e) => {
+      const el = e.target;
+      if (!el.dataset.inst || !el.dataset.key) return;
+      const uid = parseInt(el.dataset.inst, 10);
+      const inst = pipeInstances.find((x) => x.uid === uid);
+      if (!inst) return;
+      const key = el.dataset.key;
+      if (el.type === "checkbox") inst.p[key] = el.checked;
+      else if (el.type === "range") inst.p[key] = parseInt(el.value, 10);
+      else if (el.tagName === "SELECT") {
+        inst.p[key] = (key === "passes" || key === "size" || key === "tint" || key === "bwFilter" || key === "desq") ? parseInt(el.value, 10) : el.value;
+      } else {
+        inst.p[key] = el.value;
+      }
+
+      if (!inst.on) {
+        inst.on = true;
+        const card = el.closest(".dt-mod");
+        if (card) {
+          card.classList.remove("bypassed");
+          const pb = card.querySelector(".pwr-btn"); if (pb) pb.classList.add("on");
+        }
+      }
+      if (el.type === "range") {
+        const box = el.closest(".bauhaus");
+        if (box) {
+          const min = parseFloat(el.min), max = parseFloat(el.max), v = parseFloat(el.value);
+          box.querySelector(".bauhaus-fill").style.width = `${(((v - min) / Math.max(1e-6, max - min)) * 100).toFixed(1)}%`;
+          box.querySelector(".bauhaus-val").textContent = formatInstVal(inst.type, key, v);
+        }
+      }
+      if (inst.type === "dct") {
+        drawDctMini(host.querySelector(`[data-dctcv="${inst.uid}"]`), inst.on && inst.p.dctY, inst.p.tauY, inst.p.hp5);
+      }
+      if (inst.type === "film" && key === "presetId") {
+        if (inst === getPrimaryFilmInst()) activePreset = findPresetById(inst.p.presetId);
+        renderPresetList();
+      }
+      renderPipeline(false);
+    });
+
+    host.addEventListener("dblclick", (e) => {
+      const box = e.target.closest(".bauhaus");
+      if (!box || box.dataset.default === undefined) return;
+      const inp = box.querySelector("input[type=range]");
+      if (inp) { inp.value = box.dataset.default; inp.dispatchEvent(new Event("input", { bubbles: true })); }
+    });
+  }
+
+  /* ---- Preset Application & Fixed Module Helpers ---- */
+  function applyPreset(preset) {
+    activePreset = preset;
+    const stg = preset.stages || {};
+    filmicPower = (preset.id === "k10d_natural");
+    syncFilmicPowerUI();
+
+    const pf = getPrimaryFilmInst();
+    if (pf) {
+      pf.p.presetId = preset.id;
+      pf.p.monoLock = Boolean(stg.mono_lock);
+      pf.p.bwFilter = stg.bw_filter ? parseInt(stg.bw_filter, 10) : 0;
+      pf.on = (preset.id !== "k10d_natural");
+    }
+    const dctI = pipeInstances.find((x) => x.type === "dct");
+    if (dctI) {
+      dctI.on = Boolean(stg.dct_y || stg.dct_c);
+      dctI.p.dctY = Boolean(stg.dct_y);
+      dctI.p.hp5 = stg.dct_y_hp5 !== false;
+      dctI.p.tauY = stg.dct_y_tau || 16;
+      dctI.p.passes = stg.dct_y_passes || 4;
+      dctI.p.dctC = Boolean(stg.dct_c);
+    }
+    const papI = pipeInstances.find((x) => x.type === "paper");
+    if (papI) {
+      papI.p.resconC = stg.rescon_c !== undefined ? stg.rescon_c : (preset.is_bw ? 0 : 1);
+      papI.p.paper = stg.rescon_y_lut ? "hp5" : "none";
+      papI.on = (papI.p.resconC > 0 || Boolean(stg.rescon_y_lut));
+    }
+    const grI = pipeInstances.find((x) => x.type === "grain");
+    if (grI) {
+      grI.p.amt = stg.grain || 0;
+      grI.on = grI.p.amt > 0;
+    }
+    const lnI = pipeInstances.find((x) => x.type === "lens");
+    if (lnI) {
+      lnI.p.vig = stg.vignette || 0;
+      lnI.p.quartz = Boolean(stg.quartz_date);
+      lnI.on = (lnI.p.vig > 0 || lnI.p.quartz);
+    }
+
+    syncFixedLabels();
+    renderDynStack();
+    renderPresetList();
+    renderPipeline(false);
+  }
+
+  function syncBauhaus(sliderId, fillId, valId, fmtFn) {
+    const el = $(sliderId);
+    const min = parseFloat(el.min), max = parseFloat(el.max), v = parseFloat(el.value);
+    $(fillId).style.width = `${(((v - min) / Math.max(1e-6, max - min)) * 100).toFixed(1)}%`;
+    $(valId).textContent = fmtFn(v);
+  }
+
+  function syncFixedLabels() {
+    syncBauhaus("slExp", "fExp", "vExp", (v) => `${v >= 0 ? "+" : ""}${(v / 10).toFixed(1)} EV`);
+    syncBauhaus("slWbR", "fWbR", "vWbR", (v) => (v / 256).toFixed(2));
+    syncBauhaus("slWbB", "fWbB", "vWbB", (v) => (v / 256).toFixed(2));
+    syncBauhaus("slFilmicWhite", "fFilmicWhite", "vFilmicWhite", (v) => `+${(v / 10).toFixed(1)} EV`);
+    syncBauhaus("slFilmicBlack", "fFilmicBlack", "vFilmicBlack", (v) => `${(v / 10).toFixed(1)} EV`);
+    syncBauhaus("slFilmicContrast", "fFilmicContrast", "vFilmicContrast", (v) => (v / 100).toFixed(2));
+    syncBauhaus("slFilmicLat", "fFilmicLat", "vFilmicLat", (v) => `${v}%`);
+    syncBauhaus("slFilmicBal", "fFilmicBal", "vFilmicBal", (v) => `${v > 0 ? "+" : ""}${v}%`);
+    syncBauhaus("slFilmicDesat", "fFilmicDesat", "vFilmicDesat", (v) => `${v}%`);
+  }
+
+  function syncFilmicPowerUI() {
+    const btn = $("pwrFilmic");
+    const card = btn.closest(".dt-mod");
+    btn.classList.toggle("on", filmicPower);
+    card.classList.toggle("bypassed", !filmicPower);
+    applyModGroupFilter();
+  }
+
+  function applyModGroupFilter() {
+    const allCards = document.querySelectorAll("#modStack .dt-mod");
+    for (const card of allCards) {
+      const grp = card.dataset.group;
+      const isBypassed = card.classList.contains("bypassed");
+      let show = true;
+      if (currentModGroup === "active") show = !isBypassed && card.dataset.mod !== "hw";
+      else if (currentModGroup !== "all") show = (grp === currentModGroup);
+      card.classList.toggle("hidden-by-filter", !show);
+    }
+  }
+
+  function renderPresetList() {
+    const q = $("presetSearch").value.trim().toLowerCase();
+    const list = $("presetList");
+    list.innerHTML = "";
+    const pf = getPrimaryFilmInst();
+    let shown = 0;
+    for (const pr of db.presets) {
+      if (currentCat !== "ALL" && pr.category !== currentCat) continue;
+      if (q && !pr.name.toLowerCase().includes(q) && !pr.category.toLowerCase().includes(q)) continue;
+      shown++;
+      const row = document.createElement("div");
+      row.className = "preset-row" + (activePreset && activePreset.id === pr.id ? " active" : "");
+      const dotCls = pr.category === "K10D Signature" ? "sig"
+                   : (pr.is_bw ? "bw" : (pr.category === "Color Slide" ? "slide" : "neg"));
+      const rmse = pr.rmse_hw ?? 0;
+      const errBadge = pr.category === "K10D Signature" && rmse === 0 ? "K10D"
+                     : `HW ${rmse.toFixed(1)}`;
+      row.title = `Milbeaut M-4 HW (B2Y + Dual-RESCON): Δ ${pr.rmse_hw}`;
+      row.innerHTML =
+        `<div style="display:flex;align-items:center;gap:7px;min-width:0;">` +
+          `<span class="cat-dot ${dotCls}"></span>` +
+          `<span class="preset-name">${pr.name}</span>` +
+        `</div>` +
+        `<div class="preset-right"><span>${errBadge}</span></div>`;
+      row.onclick = () => applyPreset(pr);
+      list.appendChild(row);
+    }
+    $("styleCount").textContent = `${shown} styles`;
+  }
+
+  /* ---- Full-Frame DNG/.raw Loader ---- */
+  function loadFullRawIntoWasm() {
+    if (!fullRawState) return;
+    const { u16, w: fw, h: fh, name, isSample } = fullRawState;
+    const dst = new Uint16Array(wasm.memory.buffer, wasm.prime_get_raw_buf(), fw * fh);
+    if (zoom11) {
+      if (isSample || fw <= 1100) {
+        imgW = Math.max(64, (fw >> 1) & ~1);
+        imgH = Math.max(64, (fh >> 1) & ~1);
+        const cx = ((fw - imgW) >> 1) & ~1, cy = ((fh - imgH) >> 1) & ~1;
+        for (let y = 0; y < imgH; y++) dst.set(u16.subarray((cy + y) * fw + cx, (cy + y) * fw + cx + imgW), y * imgW);
+        imgXPar = 0; imgYPar = 0;
+        imgName = `${name} (2× crop)`;
+        $("btnZoom11").textContent = "2×"; $("btnZoom11").classList.add("active");
+      } else {
+        imgW = Math.min(fw & ~1, 1024); imgH = Math.min(fh & ~1, 768);
+        const cx = ((fw - imgW) >> 1) & ~1, cy = ((fh - imgH) >> 1) & ~1;
+        for (let y = 0; y < imgH; y++) dst.set(u16.subarray((cy + y) * fw + cx, (cy + y) * fw + cx + imgW), y * imgW);
+        imgXPar = 0; imgYPar = 0;
+        imgName = `${name} (1:1)`;
+        $("btnZoom11").textContent = "1:1"; $("btnZoom11").classList.add("active");
+      }
+    } else if (isSample || fw <= 1100) {
+      imgW = fw & ~1; imgH = fh & ~1;
+      for (let y = 0; y < imgH; y++) dst.set(u16.subarray(y * fw, y * fw + imgW), y * imgW);
+      imgXPar = 0; imgYPar = 0;
+      imgName = `${name} (full frame)`;
+      $("btnZoom11").textContent = "fit"; $("btnZoom11").classList.remove("active");
+    } else {
+      const step = Math.max(2, Math.ceil(fw / 1000));
+      const qw = Math.floor((fw >> 1) / step), qh = Math.floor((fh >> 1) / step);
+      imgW = qw * 2; imgH = qh * 2;
+      const invN = 1.0 / (step * step);
+      for (let qy = 0; qy < qh; qy++) {
+        const sy0 = qy * step * 2, dy0 = qy * 2 * imgW, dy1 = (qy * 2 + 1) * imgW;
+        for (let qx = 0; qx < qw; qx++) {
+          const sx0 = qx * step * 2;
+          let sR = 0, sGr = 0, sGb = 0, sB = 0;
+          for (let ky = 0; ky < step; ky++) {
+            const r0 = (sy0 + ky * 2) * fw + sx0, r1 = (sy0 + ky * 2 + 1) * fw + sx0;
+            for (let kx = 0; kx < step; kx++) {
+              const o = kx * 2;
+              sR += u16[r0 + o]; sGr += u16[r0 + o + 1]; sGb += u16[r1 + o]; sB += u16[r1 + o + 1];
+            }
+          }
+          dst[dy0 + qx * 2] = Math.round(sR * invN); dst[dy0 + qx * 2 + 1] = Math.round(sGr * invN);
+          dst[dy1 + qx * 2] = Math.round(sGb * invN); dst[dy1 + qx * 2 + 1] = Math.round(sB * invN);
+        }
+      }
+      imgXPar = 0; imgYPar = 0;
+      imgName = `${name} (full frame)`;
+      $("btnZoom11").textContent = "fit"; $("btnZoom11").classList.remove("active");
+    }
+    renderPipeline(true);
+  }
+
+  function loadDngOrRaw(buf, fileName) {
+    const dv = new DataView(buf), bytes = new Uint8Array(buf);
+    if (buf.byteLength === 3936 * 2624 * 2) {
+      const src = new Uint16Array(buf), fw = 3872, fh = 2592, u16 = new Uint16Array(fw * fh);
+      for (let y = 0; y < fh; y++) u16.set(src.subarray((16 + y) * 3936 + 32, (16 + y) * 3936 + 32 + fw), y * fw);
+      fullRawState = { u16, w: fw, h: fh, name: fileName }; zoom11 = false;
+      loadFullRawIntoWasm(); return;
+    }
+    const le = (dv.getUint16(0, false) === 0x4949);
+    if (dv.getUint16(2, le) !== 42) { alert("Unsupported file format. Drop an uncompressed K10D .DNG or 16-bit .raw dump."); return; }
+    let rawInfo = { w: 0, h: 0, bps: 12, stripOff: 0, stripBytes: 0, comp: 1, wbR: 380, wbB: 424, cropX: 0, cropY: 0, cropW: 0, cropH: 0 };
+    function readTagVals(typ, cnt, e, val) {
+      const sz = typ === 3 ? 2 : (typ === 4 ? 4 : (typ === 5 ? 8 : 1));
+      const base = (cnt * sz <= 4) ? (e + 8) : val;
+      const out = [];
+      for (let k = 0; k < cnt; k++) {
+        if (typ === 3) out.push(dv.getUint16(base + k * 2, le));
+        else if (typ === 4) out.push(dv.getUint32(base + k * 4, le));
+        else if (typ === 5) out.push(dv.getUint32(base + k * 8, le) / Math.max(1, dv.getUint32(base + k * 8 + 4, le)));
+      }
+      return out;
+    }
+    function parseIfd(off) {
+      if (!off || off + 2 > buf.byteLength) return;
+      const n = dv.getUint16(off, le);
+      let info = { w: 0, h: 0, bps: 0, stripOff: 0, stripBytes: 0, comp: 1, subIfds: [], cropX: 0, cropY: 0, cropW: 0, cropH: 0 };
+      for (let i = 0; i < n; i++) {
+        const e = off + 2 + i * 12; if (e + 12 > buf.byteLength) break;
+        const tag = dv.getUint16(e, le), typ = dv.getUint16(e + 2, le), cnt = dv.getUint32(e + 4, le);
+        const val = (typ === 3 && cnt === 1) ? dv.getUint16(e + 8, le) : dv.getUint32(e + 8, le);
+        if (tag === 256) info.w = val; else if (tag === 257) info.h = val; else if (tag === 258) info.bps = val;
+        else if (tag === 259) info.comp = val;
+        else if (tag === 273) info.stripOff = (cnt === 1) ? val : dv.getUint32(val, le);
+        else if (tag === 279) info.stripBytes = (cnt === 1) ? val : dv.getUint32(val, le);
+        else if (tag === 50719 && cnt >= 2) { const v = readTagVals(typ, 2, e, val); info.cropX = Math.round(v[0]); info.cropY = Math.round(v[1]); }
+        else if (tag === 50720 && cnt >= 2) { const v = readTagVals(typ, 2, e, val); info.cropW = Math.round(v[0]); info.cropH = Math.round(v[1]); }
+        else if (tag === 330) { if (cnt === 1) info.subIfds.push(val); else for (let k = 0; k < cnt; k++) info.subIfds.push(dv.getUint32(val + k * 4, le)); }
+        else if (tag === 50728 && typ === 5 && cnt >= 3) {
+          const r0 = dv.getUint32(val, le) / Math.max(1, dv.getUint32(val + 4, le));
+          const r1 = dv.getUint32(val + 8, le) / Math.max(1, dv.getUint32(val + 12, le));
+          const r2 = dv.getUint32(val + 16, le) / Math.max(1, dv.getUint32(val + 20, le));
+          if (r0 > 0.1 && r1 > 0.1 && r2 > 0.1) {
+            rawInfo.wbR = Math.max(180, Math.min(640, Math.round((r1 / r0) * 256)));
+            rawInfo.wbB = Math.max(180, Math.min(640, Math.round((r1 / r2) * 256)));
+          }
+        }
+      }
+      if (info.w > rawInfo.w && info.stripOff > 0 && info.comp === 1 && (info.bps === 12 || info.bps === 16)) {
+        rawInfo.w = info.w; rawInfo.h = info.h; rawInfo.bps = info.bps; rawInfo.stripOff = info.stripOff; rawInfo.stripBytes = info.stripBytes;
+        rawInfo.cropX = info.cropX; rawInfo.cropY = info.cropY; rawInfo.cropW = info.cropW; rawInfo.cropH = info.cropH;
+      }
+      for (const s of info.subIfds) parseIfd(s);
+    }
+    parseIfd(dv.getUint32(4, le));
+    if (!rawInfo.w || !rawInfo.stripOff) { alert("Could not locate uncompressed 12-bit/16-bit Bayer strip in this DNG."); return; }
+    // Respect DNG DefaultCropOrigin / DefaultCropSize (even-aligned to preserve RGGB Bayer phase & exclude optical-black borders!)
+    const cx0 = (rawInfo.cropX & ~1);
+    const cy0 = (rawInfo.cropY & ~1);
+    const fw = ((rawInfo.cropW > 0 ? Math.min(rawInfo.cropW, rawInfo.w - cx0) : rawInfo.w) & ~1);
+    const fh = ((rawInfo.cropH > 0 ? Math.min(rawInfo.cropH, rawInfo.h - cy0) : rawInfo.h) & ~1);
+    const u16 = new Uint16Array(fw * fh);
+    if (rawInfo.bps === 12) {
+      const stride = (rawInfo.w * 3) >> 1;
+      for (let y = 0; y < fh; y++) {
+        const sRow = rawInfo.stripOff + (cy0 + y) * stride, dRow = y * fw;
+        for (let x = 0; x < fw; x += 2) {
+          const sx = cx0 + x;
+          const o = sRow + (sx >> 1) * 3, b0 = bytes[o], b1 = bytes[o + 1], b2 = bytes[o + 2];
+          u16[dRow + x] = (b0 << 4) | (b1 >> 4); u16[dRow + x + 1] = ((b1 & 0x0f) << 8) | b2;
+        }
+      }
+    } else {
+      for (let y = 0; y < fh; y++) for (let x = 0; x < fw; x++) u16[y * fw + x] = dv.getUint16(rawInfo.stripOff + ((cy0 + y) * rawInfo.w + (cx0 + x)) * 2, le) & 0x0fff;
+    }
+    baseWbR = rawInfo.wbR; baseWbB = rawInfo.wbB;
+    $("slWbR").value = rawInfo.wbR; $("slWbB").value = rawInfo.wbB;
+    syncFixedLabels();
+    fullRawState = { u16, w: fw, h: fh, name: fileName }; zoom11 = false;
+    loadFullRawIntoWasm();
+  }
+
+  /* ---- Export (.K10 binary and .LUA recipe) ---- */
+  function downloadBlob(blob, filename) {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+  function fat83Name(name, ext) {
+    return `${(name || "RECIPE").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8) || "RECIPE"}.${ext}`;
+  }
+
+  /* Export literally saves the exact K10F v3 byte buffer that WASM just executed! */
+  function exportK10Binary() {
+    if (!lastCompiledK10) renderPipeline(false);
+    const activeFilms = pipeInstances.filter((x) => x.type === "film" && x.on);
+    const pr = activeFilms.length ? findPresetById(activeFilms[0].p.presetId) : (activePreset || db.presets[0]);
+    const BW_TAGS = ["", "Y8", "O21", "R25", "G11", "B47"];
+    const bwIdx = activeFilms.reduce((acc, x) => ((x.p.bwFilter | 0) > 0 ? (x.p.bwFilter | 0) : acc), 0);
+    const fnameBase = (bwIdx >= 1 && bwIdx <= 5) ? `${pr.name.replace(/[^A-Za-z0-9]/g, "").slice(0, 5)}${BW_TAGS[bwIdx]}` : pr.name;
+    downloadBlob(new Blob([lastCompiledK10], { type: "application/octet-stream" }), fat83Name(fnameBase, "K10"));
+  }
+
+  /* Run any dropped .K10 binary directly through prime_isp_exec_k10 for round-trip parity verification */
+  function runExternalK10(buf, fileName) {
+    const bytes = new Uint8Array(buf);
+    if (bytes.length < 64 || bytes[0] !== 0x4b || bytes[1] !== 0x31 || bytes[2] !== 0x30 || bytes[3] !== 0x46) {
+      alert("Not a valid K10F v3 binary recipe.");
+      return;
+    }
+    const t0 = performance.now();
+    activeRgbaCache = execK10Bytes(bytes, 0);
+    lastCompiledK10 = bytes;
+    const dt = performance.now() - t0;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const opCount = dv.getUint16(16, false);
+    const nameRaw = new TextDecoder().decode(bytes.subarray(32, 64)).replace(/\0.*$/, "") || fileName;
+    compositeViewport();
+    drawHistogram();
+    $("tagRight").textContent = `${nameRaw} (.K10)`;
+    $("botStock").textContent = `${nameRaw} (direct .K10)`;
+    $("botEngine").textContent = `K10F v3 · ${(bytes.byteLength / 1024).toFixed(1)} KB · ${opCount} ops · ${dt.toFixed(1)} ms`;
+  }
+
+  /* Expose debug/parity handle for automated verification */
+  window.__K10_FILMLAB__ = {
+    getLastK10: () => lastCompiledK10,
+    execRawK10: (u8) => execK10Bytes(u8),
+    getActiveRgba: () => activeRgbaCache,
+  };
+
+  function exportLuaRecipe() {
+    const activeFilms = pipeInstances.filter((x) => x.type === "film" && x.on);
+    const pr = activeFilms.length ? findPresetById(activeFilms[0].p.presetId) : (activePreset || db.presets[0]);
+    const activeSteps = pipeInstances.filter((x) => x.on).map((inst) => {
+      const kv = Object.entries(inst.p).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ");
+      return `    { type = ${JSON.stringify(inst.type)}, ${kv} },`;
+    });
+    const lua = [
+      `-- K10D Film Lab Multi-Instance Recipe — C:\\RECIPES\\${fat83Name(pr.name, "LUA")}`,
+      `return {`,
+      `  name = ${JSON.stringify(pr.name)},`,
+      `  exposure = { ev = ${(parseInt($("slExp").value, 10) / 10).toFixed(1)}, wb_r = ${$("slWbR").value}, wb_b = ${$("slWbB").value} },`,
+      `  filmic = { en = ${filmicPower}, white_ev = ${(parseInt($("slFilmicWhite").value, 10) / 10).toFixed(1)}, black_ev = ${(parseInt($("slFilmicBlack").value, 10) / 10).toFixed(1)}, contrast = ${(parseInt($("slFilmicContrast").value, 10) / 100).toFixed(2)}, latitude = ${$("slFilmicLat").value}, balance = ${$("slFilmicBal").value}, desat_0xb000 = ${$("slFilmicDesat").value}, chroma = "no" },`,
+      `  pipeline = {`,
+      ...activeSteps,
+      `  },`,
+      `}`,
+    ].join("\n") + "\n";
+    downloadBlob(new Blob([lua], { type: "text/plain" }), fat83Name(pr.name, "LUA"));
+  }
+
+  /* ---- Interactive Histograms & Fixed Module Wiring ---- */
+  function wireInteractiveHistograms() {
+    const box = $("scopeBox"), hint = $("histZoneHint");
+    let hDrag = null;
+    const getHistZone = (e) => {
+      const r = box.getBoundingClientRect(), frac = (e.clientX - r.left) / Math.max(1, r.width);
+      return frac < 0.25 ? "black" : (frac > 0.75 ? "white" : "exp");
+    };
+    const updateHistHint = (zone) => {
+      if (zone === "black") hint.textContent = `black point: ${(parseInt($("slFilmicBlack").value, 10) / 10).toFixed(1)} EV`;
+      else if (zone === "white") hint.textContent = `white point: +${(parseInt($("slFilmicWhite").value, 10) / 10).toFixed(1)} EV`;
+      else hint.textContent = `exposure: ${(parseInt($("slExp").value, 10) / 10).toFixed(1)} EV`;
+    };
+    box.addEventListener("pointermove", (e) => {
+      if (hDrag) {
+        const dx = e.clientX - hDrag.x0;
+        if (hDrag.zone === "black") {
+          $("slFilmicBlack").value = String(Math.max(-120, Math.min(-20, Math.round(hDrag.v0 + dx * 0.35))));
+          if (!filmicPower) { filmicPower = true; syncFilmicPowerUI(); }
+          syncFixedLabels(); updateHistHint("black"); renderPipeline(false);
+        } else if (hDrag.zone === "white") {
+          $("slFilmicWhite").value = String(Math.max(10, Math.min(80, Math.round(hDrag.v0 - dx * 0.28))));
+          if (!filmicPower) { filmicPower = true; syncFilmicPowerUI(); }
+          syncFixedLabels(); updateHistHint("white"); renderPipeline(false);
+        } else {
+          $("slExp").value = String(Math.max(-20, Math.min(20, Math.round(hDrag.v0 + dx * 0.18))));
+          syncFixedLabels(); updateHistHint("exp"); renderPipeline(true);
+        }
+        return;
+      }
+      const z = getHistZone(e);
+      if (histHoverZone !== z) { histHoverZone = z; drawHistogram(); }
+      updateHistHint(z);
+    });
+    box.addEventListener("pointerdown", (e) => {
+      const z = getHistZone(e); histHoverZone = z;
+      const v0 = z === "black" ? parseInt($("slFilmicBlack").value, 10) : (z === "white" ? parseInt($("slFilmicWhite").value, 10) : parseInt($("slExp").value, 10));
+      hDrag = { zone: z, x0: e.clientX, v0 };
+      box.classList.add("dragging"); box.setPointerCapture(e.pointerId);
+      updateHistHint(z); drawHistogram();
+    });
+    box.addEventListener("pointerup", () => { hDrag = null; box.classList.remove("dragging"); });
+    box.addEventListener("pointerleave", () => { if (!hDrag) { histHoverZone = null; drawHistogram(); } });
+    box.addEventListener("dblclick", (e) => {
+      const z = getHistZone(e);
+      if (z === "black") $("slFilmicBlack").value = "-72";
+      else if (z === "white") $("slFilmicWhite").value = "28";
+      else $("slExp").value = "0";
+      syncFixedLabels(); updateHistHint(z); renderPipeline(z === "exp");
+    });
+
+    const fc = $("filmicCanvas");
+    let fDrag = null;
+    const getFZone = (e) => {
+      const r = fc.getBoundingClientRect(), frac = (e.clientX - r.left) / Math.max(1, r.width);
+      return frac < 0.33 ? "black" : (frac > 0.67 ? "white" : "mid");
+    };
+    const redrawF = () => { const fp = computeFilmicParams(); drawFilmicGraph(fp, fp.hnStart); };
+    fc.addEventListener("pointermove", (e) => {
+      if (fDrag) {
+        const dx = e.clientX - fDrag.x0, dy = e.clientY - fDrag.y0;
+        if (!filmicPower) { filmicPower = true; syncFilmicPowerUI(); }
+        if (fDrag.zone === "black") $("slFilmicBlack").value = String(Math.max(-120, Math.min(-20, Math.round(fDrag.b0 + dx * 0.35))));
+        else if (fDrag.zone === "white") $("slFilmicWhite").value = String(Math.max(10, Math.min(80, Math.round(fDrag.w0 - dx * 0.28))));
+        else {
+          $("slFilmicContrast").value = String(Math.max(80, Math.min(220, Math.round(fDrag.c0 - dy * 0.65))));
+          $("slFilmicBal").value = String(Math.max(-50, Math.min(50, Math.round(fDrag.bal0 + dx * 0.35))));
+        }
+        syncFixedLabels(); renderPipeline(false); return;
+      }
+      const z = getFZone(e);
+      if (filmicHoverZone !== z) { filmicHoverZone = z; fc.style.cursor = z === "mid" ? "move" : "ew-resize"; redrawF(); }
+    });
+    fc.addEventListener("pointerdown", (e) => {
+      const z = getFZone(e); filmicHoverZone = z;
+      fDrag = { zone: z, x0: e.clientX, y0: e.clientY, b0: parseInt($("slFilmicBlack").value, 10), w0: parseInt($("slFilmicWhite").value, 10), c0: parseInt($("slFilmicContrast").value, 10), bal0: parseInt($("slFilmicBal").value, 10) };
+      fc.setPointerCapture(e.pointerId); redrawF();
+    });
+    fc.addEventListener("pointerup", () => { fDrag = null; });
+    fc.addEventListener("pointerleave", () => { if (!fDrag) { filmicHoverZone = null; redrawF(); } });
+    fc.addEventListener("dblclick", () => { $("btnFilmicAuto").click(); });
+  }
+
+  function wireFixedModules() {
+    for (const hdr of document.querySelectorAll("#modStack > .dt-mod > .dt-mod-hdr")) {
+      hdr.addEventListener("click", (e) => {
+        if (e.target.closest(".pwr-btn") || e.target.closest(".mod-reset")) return;
+        const card = hdr.closest(".dt-mod");
+        card.classList.toggle("collapsed");
+        const ch = hdr.querySelector(".chev");
+        if (ch) ch.textContent = card.classList.contains("collapsed") ? "▸" : "▾";
+      });
+    }
+    $("pwrFilmic").addEventListener("click", (e) => {
+      e.stopPropagation();
+      filmicPower = !filmicPower;
+      syncFilmicPowerUI();
+      renderPipeline(false);
+    });
+    for (const btn of document.querySelectorAll("#modStack > .dt-mod .mod-reset")) {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const m = btn.dataset.reset;
+        if (m === "exposure") { $("slExp").value = 0; }
+        else if (m === "wb") { $("slWbR").value = baseWbR; $("slWbB").value = baseWbB; }
+        else if (m === "filmic") {
+          $("slFilmicWhite").value = 28; $("slFilmicBlack").value = -72; $("slFilmicContrast").value = 112;
+          $("slFilmicLat").value = 25; $("slFilmicBal").value = 0; $("slFilmicDesat").value = 25;
+        }
+        syncFixedLabels();
+        renderPipeline(m === "exposure" || m === "wb");
+      });
+    }
+    for (const box of document.querySelectorAll("#modStack > .dt-mod .bauhaus")) {
+      box.addEventListener("dblclick", () => {
+        const inp = box.querySelector("input[type=range]");
+        if (inp && box.dataset.default !== undefined) { inp.value = box.dataset.default; inp.dispatchEvent(new Event("input")); }
+      });
+    }
+    $("modTabs").addEventListener("click", (e) => {
+      if (!e.target.dataset.group) return;
+      currentModGroup = e.target.dataset.group;
+      for (const t of $("modTabs").children) t.classList.toggle("active", t === e.target);
+      applyModGroupFilter();
+    });
+  }
+
+  function decodeBase64Bytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function init() {
+    let wasmBytes, sampleBuf;
+    if (window.__K10_INLINE__) {
+      wasmBytes = decodeBase64Bytes(window.__K10_INLINE__.wasmB64);
+      sampleBuf = decodeBase64Bytes(window.__K10_INLINE__.sampleB64);
+      db = window.__K10_INLINE__.presets;
+    } else {
+      const [wasmResp, presetsResp, sampleResp] = await Promise.all([
+        fetch("prime_isp.wasm"),
+        fetch("presets_t3mujinpack.json"),
+        fetch("sample_k10d_raw.bin"),
+      ]);
+      wasmBytes = new Uint8Array(await wasmResp.arrayBuffer());
+      db = await presetsResp.json();
+      sampleBuf = new Uint8Array(await sampleResp.arrayBuffer());
+    }
+    const { instance } = await WebAssembly.instantiate(wasmBytes);
+    wasm = instance.exports;
+    wasm.prime_reset_defaults();
+
+    const sr = db.sample_raw;
+    imgW = sr.width; imgH = sr.height;
+    const tmpOff = wasm.prime_get_rgba_buf();
+    new Uint8Array(wasm.memory.buffer, tmpOff, sampleBuf.length).set(sampleBuf);
+    wasm.prime_unpack_bayer12_be(tmpOff, imgW, imgH, 0, 0, imgW, imgH, (imgW * 3) >> 1);
+    const sampleU16 = new Uint16Array(new Uint16Array(wasm.memory.buffer, wasm.prime_get_raw_buf(), imgW * imgH));
+    fullRawState = { u16: sampleU16, w: imgW, h: imgH, name: sr.name || "sample_k10d_raw.bin", isSample: true };
+    zoom11 = false;
+    baseWbR = sr.wb_r; baseWbB = sr.wb_b;
+    $("slWbR").value = sr.wb_r; $("slWbB").value = sr.wb_b;
+
+    initDefaultStack();
+    wireFixedModules();
+    bindDynStackEvents();
+    wireInteractiveHistograms();
+
+    const fixedIds = [
+      "slExp", "slWbR", "slWbB",
+      "slFilmicWhite", "slFilmicBlack", "slFilmicContrast", "slFilmicLat", "slFilmicBal", "slFilmicDesat",
+    ];
+    for (const id of fixedIds) {
+      $(id).addEventListener("input", () => {
+        if (id.startsWith("slFilmic")) {
+          if (!filmicPower) { filmicPower = true; syncFilmicPowerUI(); }
+        }
+        syncFixedLabels();
+        renderPipeline(id === "slExp" || id === "slWbR" || id === "slWbB");
+      });
+    }
+
+    $("presetSearch").addEventListener("input", renderPresetList);
+    $("catTabs").addEventListener("click", (e) => {
+      if (!e.target.dataset.cat) return;
+      currentCat = e.target.dataset.cat;
+      for (const t of $("catTabs").children) t.classList.toggle("active", t === e.target);
+      renderPresetList();
+    });
+    $("btnWipe").onclick = () => { splitWipe = !splitWipe; $("btnWipe").classList.toggle("active", splitWipe); compositeViewport(); };
+    $("btnZoom11").onclick = () => { if (!fullRawState) return; zoom11 = !zoom11; loadFullRawIntoWasm(); };
+    $("btnFilmicAuto").onclick = () => {
+      if (!wasm || !wasm.prime_get_ev_hist_buf) return;
+      const evHist = new Uint32Array(wasm.memory.buffer, wasm.prime_get_ev_hist_buf(), 4 * 256);
+      let tot = 0; for (let b = 0; b < 256; b++) tot += evHist[b]; if (!tot) return;
+      // Black point from luminance 0.5% percentile with generous -1.8 EV shadow cushion (never crushes blacks!)
+      let accY = 0, bLo = 0;
+      for (let b = 0; b < 256; b++) { accY += evHist[b]; if (accY < tot * 0.005) bLo = b; }
+      // White point from peak R/G/B channel 99.8% percentile with +0.4 EV headroom (never clips saturated reds!)
+      let bHi = 0;
+      for (let ch = 1; ch <= 3; ch++) {
+        let accC = 0, cHi = 0;
+        for (let b = 0; b < 256; b++) { accC += evHist[ch * 256 + b]; if (accC <= tot * 0.998) cHi = b; }
+        if (cHi > bHi) bHi = cHi;
+      }
+      const evLo = -12.0 + (bLo / 255.0) * 16.0;
+      const evHi = -12.0 + (bHi / 255.0) * 16.0;
+      $("slFilmicBlack").value = String(Math.max(-95, Math.min(-55, Math.round((evLo - 1.8) * 10))));
+      $("slFilmicWhite").value = String(Math.max(25, Math.min(55, Math.round((evHi + 0.4) * 10))));
+      filmicPower = true; syncFilmicPowerUI(); syncFixedLabels(); renderPipeline(false);
+    };
+    $("btnResetAll").onclick = () => {
+      $("slExp").value = 0; $("slWbR").value = baseWbR; $("slWbB").value = baseWbB;
+      initDefaultStack();
+      applyPreset(db.presets[0]);
+    };
+    $("btnExportK10").onclick = exportK10Binary;
+    $("btnExportLua").onclick = exportLuaRecipe;
+    $("btnSavePng").onclick = () => {
+      const prev = splitWipe; splitWipe = false; compositeViewport();
+      $("viewCanvas").toBlob((b) => downloadBlob(b, fat83Name((activePreset || db.presets[0]).name, "png")));
+      splitWipe = prev; compositeViewport();
+    };
+    $("dngInput").onchange = (e) => { const f = e.target.files[0]; if (f) f.arrayBuffer().then((b) => loadDngOrRaw(b, f.name)); };
+
+    const dz = $("dropZone"), ov = $("dropOverlay");
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); ov.classList.add("show"); });
+    dz.addEventListener("dragleave", () => ov.classList.remove("show"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault(); ov.classList.remove("show");
+      const f = e.dataTransfer.files[0]; if (!f) return;
+      const ln = f.name.toLowerCase();
+      if (ln.endsWith(".dng") || ln.endsWith(".raw")) f.arrayBuffer().then((b) => loadDngOrRaw(b, f.name));
+      else if (ln.endsWith(".k10")) f.arrayBuffer().then((b) => runExternalK10(b, f.name));
+    });
+
+    const stage = $("canvasStage");
+    const updateWipe = (ev) => {
+      if (!splitWipe) return;
+      const r = stage.getBoundingClientRect();
+      wipeFrac = Math.max(0.02, Math.min(0.98, (ev.clientX - r.left) / r.width));
+      compositeViewport();
+    };
+    stage.addEventListener("pointerdown", (e) => { draggingWipe = true; stage.setPointerCapture(e.pointerId); updateWipe(e); });
+    stage.addEventListener("pointermove", (e) => { if (draggingWipe) updateWipe(e); });
+    stage.addEventListener("pointerup",   () => { draggingWipe = false; });
+    window.addEventListener("resize", fitCanvasToViewport);
+
+    applyPreset(db.presets[0]);
+  }
+
+  init().catch((err) => {
+    console.error(err);
+    $("hdrMeta").textContent = "Load failed: " + err.message;
+  });
+})();

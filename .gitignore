@@ -1,0 +1,4 @@
+build/
+dist/
+*.o
+web/prime_isp.wasm
