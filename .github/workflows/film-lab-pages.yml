@@ -1,0 +1,84 @@
+name: Build, Verify, Pages & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install toolchain (clang, lld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Verify submodule pins are not behind upstream branches
+        run: make check-submodules
+
+      - name: Verify web/filmlab.js syntax
+        run: node --check web/filmlab.js
+
+      - name: Build web/prime_isp.wasm via single make command
+        run: make
+
+      - name: Verify byte-identical WASM vs native QEMU (HW) and firmware (SW) kernels
+        run: make test
+
+      - name: Build standalone offline filmlab.html and web zip
+        run: make bundle
+
+      - name: Setup Pages
+        if: github.ref == 'refs/heads/main'
+        uses: actions/configure-pages@v5
+
+      - name: Stage Pages artifact (web/ + offline filmlab.html)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p pages_out
+          cp -r web/* pages_out/
+          cp dist/filmlab.html pages_out/filmlab.html
+
+      - name: Upload Pages artifact
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages_out
+
+      - name: Create GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/filmlab.html
+            dist/k10d-film-lab-web.zip
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
