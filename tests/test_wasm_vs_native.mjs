@@ -54,7 +54,7 @@ function makeMatrixLutBlock(mat16, lutFn) {
   return out;
 }
 
-function makeFullTestK10() {
+function makeFullTestK10(sharedGamma = true) {
   const B2Y_SZ = 18 + 18 + 216 + 4096 + 4096 + 12288;
   const b2y = new Uint8Array(B2Y_SZ);
   const bdv = new DataView(b2y.buffer);
@@ -83,7 +83,13 @@ function makeFullTestK10() {
   for (let i = 0; i < 4096; i++) {
     b2y[bo++] = Math.min(255, Math.round(Math.pow(i / 4095, 1 / 2.2) * 255));
   }
-  bo += 12288; // D/E/F000 unused
+  // 0x4010D000/E000/F000 independent per-channel R/G/B 12->8 gamma LUTs
+  const gammas = [2.1, 2.2, 2.35];
+  for (const g of gammas) {
+    for (let i = 0; i < 4096; i++) {
+      b2y[bo++] = Math.min(255, Math.round(Math.pow(i / 4095, 1 / g) * 255));
+    }
+  }
 
   // Build RESCON blocks (YC2RGB, 2-branch KAN BOOST, RGB2YC)
   const yc2rgb = makeMatrixLutBlock(
@@ -139,7 +145,7 @@ function makeFullTestK10() {
   const dv = new DataView(out.buffer);
   out.set([0x4b, 0x31, 0x30, 0x46], 0); // "K10F"
   dv.setUint16(4, 3, false);            // v3
-  dv.setUint16(6, 0x000e, false);       // GMACTL_SHARED | HN_B000 | MCAS_EN
+  dv.setUint16(6, sharedGamma ? 0x000e : 0x000c, false); // [GMACTL_SHARED |] HN_B000 | MCAS_EN
   dv.setUint16(8, 380, false);          // wb_r
   dv.setUint16(10, 424, false);         // wb_b
   dv.setUint16(12, 256, false);         // exposure_q8
@@ -171,60 +177,63 @@ function makeFullTestK10() {
   return out;
 }
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "k10d-parity-"));
-const rawFile = path.join(tmpDir, "raw.bin");
-const k10File = path.join(tmpDir, "test.k10");
-const natOut  = path.join(tmpDir, "native.out");
-
 const rawBytes = makeSyntheticRaw12Be(W, H);
-const k10Bytes = makeFullTestK10();
-fs.writeFileSync(rawFile, rawBytes);
-fs.writeFileSync(k10File, k10Bytes);
-
-execFileSync(nativeBin, [rawFile, String(W), String(H), k10File, natOut], { stdio: "inherit" });
-const nativeBuf = fs.readFileSync(natOut);
-
 const wasmBytes = fs.readFileSync(wasmPath);
 const { instance } = await WebAssembly.instantiate(wasmBytes);
 const wasm = instance.exports;
-wasm.prime_reset_defaults();
-const p = new Int32Array(wasm.memory.buffer, wasm.prime_get_params(), 21);
-p[1] = W; p[2] = H; p[3] = 0; p[4] = 0;
 
-const tmpOff = wasm.prime_get_rgba_buf();
-new Uint8Array(wasm.memory.buffer, tmpOff, rawBytes.byteLength).set(rawBytes);
-wasm.prime_unpack_bayer12_be(tmpOff, W, H, 0, 0, W, H, (W * 3) >> 1);
-new Uint8Array(wasm.memory.buffer, wasm.prime_get_k10_buf(), k10Bytes.byteLength).set(k10Bytes);
+for (const sharedGamma of [true, false]) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "k10d-parity-"));
+  const rawFile = path.join(tmpDir, "raw.bin");
+  const k10File = path.join(tmpDir, "test.k10");
+  const natOut  = path.join(tmpDir, "native.out");
 
-const rc = wasm.prime_isp_exec_k10(k10Bytes.byteLength);
-if (rc !== 0) {
-  console.error(`FAIL: WASM prime_isp_exec_k10 returned ${rc}`);
-  process.exit(1);
-}
+  const k10Bytes = makeFullTestK10(sharedGamma);
+  fs.writeFileSync(rawFile, rawBytes);
+  fs.writeFileSync(k10File, k10Bytes);
 
-const rgbaLen = W * H * 4;
-const histLen = 4 * 256 * 4;
-const wasmOut = Buffer.concat([
-  Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.prime_get_rgba_buf(), rgbaLen)),
-  Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.prime_get_hist_buf(), histLen)),
-  Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.prime_get_ev_hist_buf(), histLen)),
-]);
+  execFileSync(nativeBin, [rawFile, String(W), String(H), k10File, natOut], { stdio: "inherit" });
+  const nativeBuf = fs.readFileSync(natOut);
 
-fs.rmSync(tmpDir, { recursive: true, force: true });
+  wasm.prime_reset_defaults();
+  const p = new Int32Array(wasm.memory.buffer, wasm.prime_get_params(), 21);
+  p[1] = W; p[2] = H; p[3] = 0; p[4] = 0;
 
-const shaNat = crypto.createHash("sha256").update(nativeBuf).digest("hex");
-const shaWasm = crypto.createHash("sha256").update(wasmOut).digest("hex");
+  const tmpOff = wasm.prime_get_rgba_buf();
+  new Uint8Array(wasm.memory.buffer, tmpOff, rawBytes.byteLength).set(rawBytes);
+  wasm.prime_unpack_bayer12_be(tmpOff, W, H, 0, 0, W, H, (W * 3) >> 1);
+  new Uint8Array(wasm.memory.buffer, wasm.prime_get_k10_buf(), k10Bytes.byteLength).set(k10Bytes);
 
-if (!nativeBuf.equals(wasmOut)) {
-  let firstDiff = -1, diffs = 0;
-  for (let i = 0; i < Math.min(nativeBuf.length, wasmOut.length); i++) {
-    if (nativeBuf[i] !== wasmOut[i]) {
-      if (firstDiff < 0) firstDiff = i;
-      diffs++;
-    }
+  const rc = wasm.prime_isp_exec_k10(k10Bytes.byteLength);
+  if (rc !== 0) {
+    console.error(`FAIL: WASM prime_isp_exec_k10 returned ${rc}`);
+    process.exit(1);
   }
-  console.error(`FAIL: WASM != Native! bytes=${diffs} firstDiff=${firstDiff} native=${shaNat} wasm=${shaWasm}`);
-  process.exit(1);
-}
 
-console.log(`PASS: 100% byte-identical WASM == Native (${wasmOut.length} bytes, SHA-256 ${shaWasm})`);
+  const rgbaLen = W * H * 4;
+  const histLen = 4 * 256 * 4;
+  const wasmOut = Buffer.concat([
+    Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.prime_get_rgba_buf(), rgbaLen)),
+    Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.prime_get_hist_buf(), histLen)),
+    Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.prime_get_ev_hist_buf(), histLen)),
+  ]);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  const shaNat = crypto.createHash("sha256").update(nativeBuf).digest("hex");
+  const shaWasm = crypto.createHash("sha256").update(wasmOut).digest("hex");
+
+  if (!nativeBuf.equals(wasmOut)) {
+    let firstDiff = -1, diffs = 0;
+    for (let i = 0; i < Math.min(nativeBuf.length, wasmOut.length); i++) {
+      if (nativeBuf[i] !== wasmOut[i]) {
+        if (firstDiff < 0) firstDiff = i;
+        diffs++;
+      }
+    }
+    console.error(`FAIL (${sharedGamma ? "C000" : "D/E/F000"}): WASM != Native! bytes=${diffs} firstDiff=${firstDiff} native=${shaNat} wasm=${shaWasm}`);
+    process.exit(1);
+  }
+
+  console.log(`PASS (${sharedGamma ? "shared C000" : "per-ch D/E/F000"}): 100% byte-identical WASM == Native (${wasmOut.length} bytes, SHA-256 ${shaWasm})`);
+}

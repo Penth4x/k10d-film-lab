@@ -30,8 +30,11 @@ static uint32_t hist_buf[4u * 256u];
 static uint32_t ev_hist_buf[4u * 256u];
 static uint8_t  k10_buf[K10_BUF_CAPACITY];
 
-/* 5-row rolling WB-applied Bayer window + row chroma scratch for prime_b2y_develop_row() */
+/* 5-row rolling WB-applied Bayer window + 5-row 12-bit linear RGB rings + row chroma scratch */
 static uint16_t bayer_win[5u * (MAX_W + 4u)];
+static uint16_t lin_r[5u][MAX_W], lin_g[5u][MAX_W], lin_b[5u][MAX_W];
+static uint16_t ynr_r[5u][MAX_W], ynr_g[5u][MAX_W], ynr_b[5u][MAX_W];
+static uint16_t out_r[MAX_W],     out_g[MAX_W],     out_b[MAX_W];
 static uint8_t  row_rcb[MAX_W + 4u];
 static uint8_t  row_rcr[MAX_W + 4u];
 
@@ -399,59 +402,33 @@ WASM_EXPORT int prime_isp_exec_k10(uint32_t k10_len) {
         }
     }
     mem_copy(bank_4010 + 0xb000u, b2y_in + 252u, 4096u);/* 0x4010B000 HN-LUT */
-    mem_copy(bank_4010 + 0xc000u, b2y_in + 252u + 4096u, 4096u); /* 0x4010C000 shared tone LUT */
-    wr_4010[0xc000u] = 1u;
-
-    PrimeB2y b2y;
-    prime_b2y_from_regs(&b2y, bank_4010, wr_4010, 0x0007u);
-    for (int s = 0; s < 4; s++) {
-        b2y.gain[s] = (int)(((uint32_t)b2y.gain[s] * (uint32_t)exposure_q8) >> 8);
+    if (hdr_flags & K10_HDR_GMACTL_SHARED) {
+        mem_copy(bank_4010 + 0xc000u, b2y_in + 252u + 4096u, 4096u); /* 0x4010C000 broadcast LUT */
+        wr_4010[0xc000u] = 1u;
+    } else {
+        /* Per-channel 12->8 hardware RGB gamma LUTs (0x4010D000=R, E000=G, F000=B; Body #2 d364) */
+        const uint8_t *rgb_lut = b2y_in + 252u + 4096u + 4096u;
+        mem_copy(bank_4010 + 0xd000u, rgb_lut + 0u,    4096u);
+        mem_copy(bank_4010 + 0xe000u, rgb_lut + 4096u, 4096u);
+        mem_copy(bank_4010 + 0xf000u, rgb_lut + 8192u, 4096u);
+        wr_4010[0xd000u] = wr_4010[0xe000u] = wr_4010[0xf000u] = 1u;
     }
 
-    compute_ev_histogram(w, h, g_params.x_par, g_params.y_par, b2y.gain, ob_ped);
-
-    /* Stage 1: Hardware B2Y Develop via QEMU's exact prime_b2y_develop_row() */
-    uint32_t bw = w + 4u;
-    uint32_t cw = w >> 1;
-    for (int32_t r = 0; r < 5; r++) {
-        fill_bayer_win_row(&b2y, w, h, g_params.x_par, g_params.y_par, ob_ped, r - 2, bayer_win + (uint32_t)r * bw);
-    }
-    for (uint32_t y = 0; y < h; y++) {
-        if (y > 0u) {
-            mem_copy(bayer_win, bayer_win + bw, 4u * bw * (uint32_t)sizeof(uint16_t));
-            fill_bayer_win_row(&b2y, w, h, g_params.x_par, g_params.y_par, ob_ped, (int32_t)y + 2, bayer_win + 4u * bw);
-        }
-        prime_b2y_develop_row(&b2y, bayer_win, bw, 0u, g_params.x_par, (g_params.y_par + y) & 1u, w,
-                              plane_y + y * w, plane_cb + y * cw, plane_cr + y * cw,
-                              row_rcb, row_rcr);
-    }
-
-    /* Stage 2..N: Execute ordered post-B2Y op list strictly from K10F binary */
-    uint32_t npix = w * h;
+    /* Pre-scan K10F ops for hardware B2Y YNR (0x40100700) and 5x5 EE (0x40100800..080E) so they
+     * execute at their exact physical Milbeaut M-4 silicon position: 12-bit linear RGB BEFORE
+     * 0x4010B000 gain and 0x4010C000..F000 gamma (Body #2 d364). */
     for (uint32_t i = 0; i < op_count; i++) {
         uint32_t eo = ops_off + i * 16u;
         uint8_t  opcode = k10_buf[eo + 0u];
-        uint8_t  oflags = k10_buf[eo + 1u];
         uint16_t p0     = rd_be16(k10_buf, eo + 2u);
-        uint16_t p1     = rd_be16(k10_buf, eo + 4u);
-        uint16_t p2     = rd_be16(k10_buf, eo + 6u);
         uint32_t poff   = rd_be32(k10_buf, eo + 8u);
         uint32_t plen   = rd_be32(k10_buf, eo + 12u);
         if (plen > 0u && (poff > k10_len || plen > k10_len - poff)) return -7;
-
-        switch (opcode) {
-        case K10_OP_YNR: {
-            /* Hardware B2Y YNR (0x40100700) via QEMU's exact prime_b2y_ynr() kernel */
+        if (opcode == K10_OP_YNR) {
             wr_be16(bank_4010, 0x0700u, p0);
             wr_4010[0x0702u] = 0u;
             wr_4010[0x0704u] = 0u;
-            PrimeB2y ynr_p;
-            prime_b2y_from_regs(&ynr_p, bank_4010, wr_4010, 0x0007u);
-            prime_b2y_ynr(&ynr_p, plane_y, w, h, w, rgba_buf);
-            break;
-        }
-        case K10_OP_EE: {
-            /* Hardware B2Y 5x5 Edge Enhancement (0x40100800..080E) via QEMU's exact prime_b2y_ee5x5() */
+        } else if (opcode == K10_OP_EE) {
             wr_be16(bank_4010, 0x0800u, 0x8003u);
             if (plen == 12u) {
                 mem_copy(bank_4010 + 0x0802u, k10_buf + poff, 12u);
@@ -468,11 +445,106 @@ WASM_EXPORT int prime_isp_exec_k10(uint32_t k10_len) {
             wr_4010[0x3000u] = 0u;
             wr_4010[0x4000u] = 0u;
             wr_4010[0x5000u] = 0u;
-            PrimeB2y ee_p;
-            prime_b2y_from_regs(&ee_p, bank_4010, wr_4010, 0x0007u);
-            prime_b2y_ee5x5(&ee_p, plane_y, w, h, w, rgba_buf);
-            break;
         }
+    }
+
+    PrimeB2y b2y;
+    prime_b2y_from_regs(&b2y, bank_4010, wr_4010, 0x0007u);
+    for (int s = 0; s < 4; s++) {
+        b2y.gain[s] = (int)(((uint32_t)b2y.gain[s] * (uint32_t)exposure_q8) >> 8);
+    }
+
+    compute_ev_histogram(w, h, g_params.x_par, g_params.y_par, b2y.gain, ob_ped);
+
+    /* Stage 1: Hardware B2Y Develop via QEMU's exact prime_b2y_* kernels */
+    uint32_t bw = w + 4u;
+    uint32_t cw = w >> 1;
+    if (!b2y.ynr_en && !b2y.ee_en) {
+        for (int32_t r = 0; r < 5; r++) {
+            fill_bayer_win_row(&b2y, w, h, g_params.x_par, g_params.y_par, ob_ped, r - 2, bayer_win + (uint32_t)r * bw);
+        }
+        for (uint32_t y = 0; y < h; y++) {
+            if (y > 0u) {
+                mem_copy(bayer_win, bayer_win + bw, 4u * bw * (uint32_t)sizeof(uint16_t));
+                fill_bayer_win_row(&b2y, w, h, g_params.x_par, g_params.y_par, ob_ped, (int32_t)y + 2, bayer_win + 4u * bw);
+            }
+            prime_b2y_develop_row(&b2y, bayer_win, bw, 0u, g_params.x_par, (g_params.y_par + y) & 1u, w,
+                                  plane_y + y * w, plane_cb + y * cw, plane_cr + y * cw,
+                                  row_rcb, row_rcr);
+        }
+    } else {
+        /* 5-row streaming linear RGB rings for hardware YNR + 5x5 EE before B000 & gamma */
+        for (int32_t r = 0; r < 5; r++) {
+            fill_bayer_win_row(&b2y, w, h, g_params.x_par, g_params.y_par, ob_ped, r - 2, bayer_win + (uint32_t)r * bw);
+        }
+        int32_t lin_loaded = -1, ynr_loaded = -1;
+        for (uint32_t y = 0; y < h; y++) {
+            int32_t need_lin = (int32_t)y + ((b2y.ynr_en && b2y.ee_en) ? 4 : 2);
+            if (need_lin >= (int32_t)h) need_lin = (int32_t)h - 1;
+            while (lin_loaded < need_lin) {
+                lin_loaded++;
+                if (lin_loaded > 0) {
+                    mem_copy(bayer_win, bayer_win + bw, 4u * bw * (uint32_t)sizeof(uint16_t));
+                    fill_bayer_win_row(&b2y, w, h, g_params.x_par, g_params.y_par, ob_ped, lin_loaded + 2, bayer_win + 4u * bw);
+                }
+                int slot = lin_loaded % 5;
+                prime_b2y_linear_row(&b2y, bayer_win, bw, 0u, g_params.x_par, (g_params.y_par + (uint32_t)lin_loaded) & 1u,
+                                     w, lin_r[slot], lin_g[slot], lin_b[slot]);
+            }
+            if (b2y.ynr_en && b2y.ee_en) {
+                int32_t need_ynr = (int32_t)y + 2;
+                if (need_ynr >= (int32_t)h) need_ynr = (int32_t)h - 1;
+                while (ynr_loaded < need_ynr) {
+                    ynr_loaded++;
+                    const uint16_t *wr[5], *wg[5], *wb[5];
+                    for (int dy = -2; dy <= 2; dy++) {
+                        int32_t sy = ynr_loaded + dy;
+                        if (sy < 0) sy = 0; else if (sy >= (int32_t)h) sy = (int32_t)h - 1;
+                        wr[dy + 2] = lin_r[sy % 5]; wg[dy + 2] = lin_g[sy % 5]; wb[dy + 2] = lin_b[sy % 5];
+                    }
+                    int yslot = ynr_loaded % 5;
+                    prime_b2y_ynr_row(&b2y, wr, wg, wb, w, ynr_r[yslot], ynr_g[yslot], ynr_b[yslot]);
+                }
+                const uint16_t *er[5], *eg[5], *eb[5];
+                for (int dy = -2; dy <= 2; dy++) {
+                    int32_t sy = (int32_t)y + dy;
+                    if (sy < 0) sy = 0; else if (sy >= (int32_t)h) sy = (int32_t)h - 1;
+                    er[dy + 2] = ynr_r[sy % 5]; eg[dy + 2] = ynr_g[sy % 5]; eb[dy + 2] = ynr_b[sy % 5];
+                }
+                prime_b2y_ee5x5_row(&b2y, er, eg, eb, w, out_r, out_g, out_b);
+            } else {
+                const uint16_t *wr[5], *wg[5], *wb[5];
+                for (int dy = -2; dy <= 2; dy++) {
+                    int32_t sy = (int32_t)y + dy;
+                    if (sy < 0) sy = 0; else if (sy >= (int32_t)h) sy = (int32_t)h - 1;
+                    wr[dy + 2] = lin_r[sy % 5]; wg[dy + 2] = lin_g[sy % 5]; wb[dy + 2] = lin_b[sy % 5];
+                }
+                if (b2y.ynr_en) prime_b2y_ynr_row(&b2y, wr, wg, wb, w, out_r, out_g, out_b);
+                else            prime_b2y_ee5x5_row(&b2y, wr, wg, wb, w, out_r, out_g, out_b);
+            }
+            prime_b2y_finish_row(&b2y, out_r, out_g, out_b, w, plane_y + y * w,
+                                 plane_cb + y * cw, plane_cr + y * cw, row_rcb, row_rcr);
+        }
+    }
+
+    /* Stage 2..N: Execute ordered post-B2Y op list strictly from K10F binary */
+    uint32_t npix = w * h;
+    for (uint32_t i = 0; i < op_count; i++) {
+        uint32_t eo = ops_off + i * 16u;
+        uint8_t  opcode = k10_buf[eo + 0u];
+        uint8_t  oflags = k10_buf[eo + 1u];
+        uint16_t p0     = rd_be16(k10_buf, eo + 2u);
+        uint16_t p1     = rd_be16(k10_buf, eo + 4u);
+        uint16_t p2     = rd_be16(k10_buf, eo + 6u);
+        uint32_t poff   = rd_be32(k10_buf, eo + 8u);
+        uint32_t plen   = rd_be32(k10_buf, eo + 12u);
+        if (plen > 0u && (poff > k10_len || plen > k10_len - poff)) return -7;
+
+        switch (opcode) {
+        case K10_OP_YNR:
+        case K10_OP_EE:
+            /* Already executed inside Stage 1 B2Y 12-bit linear RGB pipeline (pre-B000/gamma). */
+            break;
         case K10_OP_DCT400A: {
             if (plen != 580u) return -9;
             const uint8_t *pay = k10_buf + poff;
