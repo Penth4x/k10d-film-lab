@@ -382,6 +382,18 @@
     ];
   }
 
+  /* Pack a 1056-byte RESCON 4:4:4 block: 4x256B channel LUTs + 16x int16 BE Q8 matrix. */
+  function makeRescon4Block(l0, l1, l2, l3, mat16) {
+    const out = new Uint8Array(1056);
+    out.set(l0, 0);
+    out.set(l1, 256);
+    out.set(l2, 512);
+    out.set(l3, 768);
+    const dv = new DataView(out.buffer);
+    for (let k = 0; k < 16; k++) dv.setInt16(1024 + k * 2, mat16[k], false);
+    return out;
+  }
+
   /* Build a real 1056-byte RESCON 4:4:4 pass for 4-way R/G/B Color Balance + Brilliance. */
   function buildColorBalanceResconPayload(cbInsts) {
     let any = false;
