@@ -1478,6 +1478,70 @@
     renderPipeline(true);
   }
 
+  /* Decode Pentax PEF lossless 13-category Huffman-DPCM compressed RAW (Compression=65535).
+   * Matches Milbeaut M-4 0x40090000 hardware codec and Pentax MakerNote tag 0x0220 bit-for-bit. */
+  function decodePentaxPef(bytes, stripOff, stripBytes, fullW, fullH, huffInfo, cx0, cy0, fw, fh) {
+    /* Stock K10D ROM default 13-category table (prime_huff_sched_load_tables @ 0x10503d5c) */
+    const DEF_CODES = [0xf00, 0xc00, 0x800, 0x000, 0x400, 0xa00, 0xe00, 0xf80, 0xfc0, 0xfe0, 0xff0, 0xff8, 0xffc];
+    const DEF_LENS  = [5, 3, 3, 2, 2, 3, 4, 6, 7, 8, 9, 10, 10];
+    let codes = DEF_CODES, lens = DEF_LENS, dep = 13, initPred = 0;
+    if (huffInfo && huffInfo.dep >= 12 && huffInfo.dep <= 15 && huffInfo.codes.length === huffInfo.dep) {
+      codes = huffInfo.codes; lens = huffInfo.lens; dep = huffInfo.dep; initPred = huffInfo.initPred || 0;
+    }
+    /* Fast 12-bit prefix lookup table (handles up to 12-bit Huffman codes in O(1)) */
+    const lutCat = new Int8Array(4096).fill(-1);
+    const lutLen = new Uint8Array(4096);
+    for (let c = 0; c < dep; c++) {
+      const len = lens[c];
+      if (!len || len > 12) continue;
+      const base = (codes[c] & 0xfff) & (~((1 << (12 - len)) - 1) & 0xfff);
+      const span = 1 << (12 - len);
+      for (let k = 0; k < span; k++) { lutCat[base + k] = c; lutLen[base + k] = len; }
+    }
+    const maxVal = (1 << Math.min(14, dep - 1)) - 1;
+    const u16 = new Uint16Array(fw * fh);
+    const end = Math.min(bytes.length, stripOff + (stripBytes || (bytes.length - stripOff)));
+    let ip = stripOff, acc = 0, nb = 0;
+    const vp00 = [initPred, initPred], vp10 = [initPred, initPred];
+    const hp = [initPred, initPred];
+    for (let y = 0; y < fullH; y++) {
+      const vp = (y & 1) ? vp10 : vp00;
+      const storeRow = (y >= cy0 && y < cy0 + fh);
+      const dRow = storeRow ? (y - cy0) * fw : 0;
+      for (let x = 0; x < fullW; x++) {
+        while (nb < 16 && ip < end) { acc = ((acc << 8) | bytes[ip++]) >>> 0; nb += 8; }
+        const top12 = nb >= 12 ? ((acc >>> (nb - 12)) & 0xfff) : ((acc << (12 - nb)) & 0xfff);
+        let cat = lutCat[top12], clen = lutLen[top12];
+        if (cat < 0) {
+          /* Slow fallback for >12-bit codes */
+          cat = 0; clen = 0;
+          for (let c = 0; c < dep; c++) {
+            const l = lens[c];
+            if (!l || l > nb) continue;
+            const bits = (acc >>> (nb - l)) & ((1 << l) - 1);
+            const want = codes[c] >>> Math.max(0, 12 - l);
+            if (bits === want) { cat = c; clen = l; break; }
+          }
+        }
+        nb -= clen;
+        let d = 0;
+        if (cat > 0) {
+          while (nb < cat && ip < end) { acc = ((acc << 8) | bytes[ip++]) >>> 0; nb += 8; }
+          const db = nb >= cat ? ((acc >>> (nb - cat)) & ((1 << cat) - 1)) : 0;
+          if (nb >= cat) nb -= cat;
+          d = (db & (1 << (cat - 1))) ? db : (db - (1 << cat) + 1);
+        }
+        const pred = x < 2 ? vp[x] : hp[x & 1];
+        let v = pred + d;
+        if (v < 0) v = 0; else if (v > maxVal) v = maxVal;
+        if (x < 2) vp[x] = v;
+        hp[x & 1] = v;
+        if (storeRow && x >= cx0 && x < cx0 + fw) u16[dRow + (x - cx0)] = v;
+      }
+    }
+    return u16;
+  }
+
   function loadDngOrRaw(buf, fileName) {
     const dv = new DataView(buf), bytes = new Uint8Array(buf);
     if (buf.byteLength === 3936 * 2624 * 2) {
@@ -1487,21 +1551,75 @@
       loadFullRawIntoWasm(); return;
     }
     const le = (dv.getUint16(0, false) === 0x4949);
-    if (dv.getUint16(2, le) !== 42) { alert("Unsupported file format. Drop an uncompressed K10D .DNG or 16-bit .raw dump."); return; }
-    let rawInfo = { w: 0, h: 0, bps: 12, stripOff: 0, stripBytes: 0, comp: 1, wbR: 380, wbB: 424, cropX: 0, cropY: 0, cropW: 0, cropH: 0 };
-    function readTagVals(typ, cnt, e, val) {
+    const be = (dv.getUint16(0, false) === 0x4d4d);
+    if ((!le && !be) || dv.getUint16(2, le) !== 42) {
+      alert("Unsupported file format. Drop a Pentax K10D .DNG, .PEF, or 16-bit .raw dump.");
+      return;
+    }
+    let rawInfo = { w: 0, h: 0, bps: 12, stripOff: 0, stripBytes: 0, comp: 1, wbR: 380, wbB: 424, wbSet: false,
+                    cropX: 0, cropY: 0, cropW: 0, cropH: 0, pefHuff: null };
+    function readTagVals(typ, cnt, e, val, isLe = le, baseShift = 0) {
       const sz = typ === 3 ? 2 : (typ === 4 ? 4 : (typ === 5 ? 8 : 1));
-      const base = (cnt * sz <= 4) ? (e + 8) : val;
+      const base = (cnt * sz <= 4) ? (e + 8) : (baseShift + val);
       const out = [];
       for (let k = 0; k < cnt; k++) {
-        if (typ === 3) out.push(dv.getUint16(base + k * 2, le));
-        else if (typ === 4) out.push(dv.getUint32(base + k * 4, le));
-        else if (typ === 5) out.push(dv.getUint32(base + k * 8, le) / Math.max(1, dv.getUint32(base + k * 8 + 4, le)));
+        if (base + (k + 1) * sz > buf.byteLength) break;
+        if (typ === 3) out.push(dv.getUint16(base + k * 2, isLe));
+        else if (typ === 4) out.push(dv.getUint32(base + k * 4, isLe));
+        else if (typ === 5) out.push(dv.getUint32(base + k * 8, isLe) / Math.max(1, dv.getUint32(base + k * 8 + 4, isLe)));
       }
       return out;
     }
+    function parsePentaxMakerNote(mo, mlen) {
+      if (!mo || mo + 12 > buf.byteLength) return;
+      let ifdOff = 0, mLe = le, baseShift = 0;
+      if (bytes[mo] === 0x41 && bytes[mo + 1] === 0x4f && bytes[mo + 2] === 0x43 && bytes[mo + 3] === 0x00) {
+        /* Pentax "AOC\0MM" / "AOC\0II" — offsets are TIFF-file-relative */
+        mLe = (bytes[mo + 4] === 0x49 && bytes[mo + 5] === 0x49);
+        ifdOff = mo + 6;
+        baseShift = 0;
+      } else if (bytes[mo] === 0x50 && bytes[mo + 1] === 0x45 && bytes[mo + 2] === 0x4e && bytes[mo + 3] === 0x54) {
+        /* "PENTAX \0MM" — offsets are MakerNote-relative */
+        mLe = (bytes[mo + 8] === 0x49 && bytes[mo + 9] === 0x49);
+        ifdOff = mo + 10;
+        baseShift = mo;
+      } else {
+        return;
+      }
+      if (ifdOff + 2 > buf.byteLength) return;
+      const n = dv.getUint16(ifdOff, mLe);
+      for (let i = 0; i < n; i++) {
+        const e = ifdOff + 2 + i * 12; if (e + 12 > buf.byteLength) break;
+        const tag = dv.getUint16(e, mLe), typ = dv.getUint16(e + 2, mLe), cnt = dv.getUint32(e + 4, mLe);
+        const val = (typ === 3 && cnt === 1) ? dv.getUint16(e + 8, mLe) : dv.getUint32(e + 8, mLe);
+        if (tag === 0x0201 && !rawInfo.wbSet && cnt >= 4) {
+          /* Pentax MakerNote WhiteBalance RGGB (stock K10D writes wb << 5, G = 8192) */
+          const wv = readTagVals(typ, 4, e, val, mLe, baseShift);
+          if (wv.length >= 4 && wv[1] > 0 && wv[2] > 0) {
+            rawInfo.wbR = Math.max(180, Math.min(640, Math.round((wv[0] * 256) / wv[1])));
+            rawInfo.wbB = Math.max(180, Math.min(640, Math.round((wv[3] * 256) / wv[2])));
+            rawInfo.wbSet = true;
+          }
+        } else if (tag === 0x0220 && cnt >= 40) {
+          /* Pentax PEF HuffmanTable: u16 prefix, 12B hdr (incl init @ +2), dep*u16 codes, dep*u8 lens */
+          const off = baseShift + val;
+          if (off + 14 <= buf.byteLength) {
+            const dep = (dv.getUint16(off, mLe) + 12) & 15;
+            if (dep >= 12 && dep <= 15 && off + 14 + dep * 3 <= buf.byteLength) {
+              const initPred = dv.getUint16(off + 2, mLe) & 0x03ff;
+              const codes = [], lens = [];
+              for (let c = 0; c < dep; c++) codes.push(dv.getUint16(off + 14 + c * 2, mLe));
+              for (let c = 0; c < dep; c++) lens.push(bytes[off + 14 + dep * 2 + c]);
+              rawInfo.pefHuff = { dep, initPred, codes, lens };
+            }
+          }
+        }
+      }
+    }
+    const visited = new Set();
     function parseIfd(off) {
-      if (!off || off + 2 > buf.byteLength) return;
+      if (!off || off + 2 > buf.byteLength || visited.has(off)) return;
+      visited.add(off);
       const n = dv.getUint16(off, le);
       let info = { w: 0, h: 0, bps: 0, stripOff: 0, stripBytes: 0, comp: 1, subIfds: [], cropX: 0, cropY: 0, cropW: 0, cropH: 0 };
       for (let i = 0; i < n; i++) {
@@ -1512,6 +1630,8 @@
         else if (tag === 259) info.comp = val;
         else if (tag === 273) info.stripOff = (cnt === 1) ? val : dv.getUint32(val, le);
         else if (tag === 279) info.stripBytes = (cnt === 1) ? val : dv.getUint32(val, le);
+        else if (tag === 34665) info.subIfds.push(val); /* ExifIFD -> MakerNote */
+        else if (tag === 37500) parsePentaxMakerNote(val, cnt); /* MakerNote (0x927C) */
         else if (tag === 50719 && cnt >= 2) { const v = readTagVals(typ, 2, e, val); info.cropX = Math.round(v[0]); info.cropY = Math.round(v[1]); }
         else if (tag === 50720 && cnt >= 2) { const v = readTagVals(typ, 2, e, val); info.cropW = Math.round(v[0]); info.cropH = Math.round(v[1]); }
         else if (tag === 330) { if (cnt === 1) info.subIfds.push(val); else for (let k = 0; k < cnt; k++) info.subIfds.push(dv.getUint32(val + k * 4, le)); }
@@ -1522,24 +1642,38 @@
           if (r0 > 0.1 && r1 > 0.1 && r2 > 0.1) {
             rawInfo.wbR = Math.max(180, Math.min(640, Math.round((r1 / r0) * 256)));
             rawInfo.wbB = Math.max(180, Math.min(640, Math.round((r1 / r2) * 256)));
+            rawInfo.wbSet = true;
           }
         }
       }
-      if (info.w > rawInfo.w && info.stripOff > 0 && info.comp === 1 && (info.bps === 12 || info.bps === 16)) {
-        rawInfo.w = info.w; rawInfo.h = info.h; rawInfo.bps = info.bps; rawInfo.stripOff = info.stripOff; rawInfo.stripBytes = info.stripBytes;
+      const isRawComp = (info.comp === 1 || info.comp === 65535);
+      if (info.w > rawInfo.w && info.stripOff > 0 && isRawComp && (info.bps === 12 || info.bps === 16 || info.comp === 65535)) {
+        rawInfo.w = info.w; rawInfo.h = info.h; rawInfo.bps = info.bps || 12; rawInfo.comp = info.comp;
+        rawInfo.stripOff = info.stripOff; rawInfo.stripBytes = info.stripBytes;
         rawInfo.cropX = info.cropX; rawInfo.cropY = info.cropY; rawInfo.cropW = info.cropW; rawInfo.cropH = info.cropH;
       }
       for (const s of info.subIfds) parseIfd(s);
+      const nextPos = off + 2 + n * 12;
+      if (nextPos + 4 <= buf.byteLength) {
+        const nxt = dv.getUint32(nextPos, le);
+        if (nxt) parseIfd(nxt);
+      }
     }
     parseIfd(dv.getUint32(4, le));
-    if (!rawInfo.w || !rawInfo.stripOff) { alert("Could not locate uncompressed 12-bit/16-bit Bayer strip in this DNG."); return; }
-    // Respect DNG DefaultCropOrigin / DefaultCropSize (even-aligned to preserve RGGB Bayer phase & exclude optical-black borders!)
-    const cx0 = (rawInfo.cropX & ~1);
-    const cy0 = (rawInfo.cropY & ~1);
-    const fw = ((rawInfo.cropW > 0 ? Math.min(rawInfo.cropW, rawInfo.w - cx0) : rawInfo.w) & ~1);
-    const fh = ((rawInfo.cropH > 0 ? Math.min(rawInfo.cropH, rawInfo.h - cy0) : rawInfo.h) & ~1);
-    const u16 = new Uint16Array(fw * fh);
-    if (rawInfo.bps === 12) {
+    if (!rawInfo.w || !rawInfo.stripOff) { alert("Could not locate 12-bit/16-bit Bayer or Pentax PEF RAW strip in this file."); return; }
+    // Respect DNG DefaultCropOrigin / DefaultCropSize, or strip K10D 3936x2624 optical-black border (32,16 -> 3872x2592)
+    let cx0 = (rawInfo.cropX & ~1);
+    let cy0 = (rawInfo.cropY & ~1);
+    let fw = ((rawInfo.cropW > 0 ? Math.min(rawInfo.cropW, rawInfo.w - cx0) : rawInfo.w) & ~1);
+    let fh = ((rawInfo.cropH > 0 ? Math.min(rawInfo.cropH, rawInfo.h - cy0) : rawInfo.h) & ~1);
+    if (rawInfo.cropW === 0 && rawInfo.w === 3936 && rawInfo.h === 2624) {
+      cx0 = 32; cy0 = 16; fw = 3872; fh = 2592;
+    }
+    let u16;
+    if (rawInfo.comp === 65535) {
+      u16 = decodePentaxPef(bytes, rawInfo.stripOff, rawInfo.stripBytes, rawInfo.w, rawInfo.h, rawInfo.pefHuff, cx0, cy0, fw, fh);
+    } else if (rawInfo.bps === 12) {
+      u16 = new Uint16Array(fw * fh);
       const stride = (rawInfo.w * 3) >> 1;
       for (let y = 0; y < fh; y++) {
         const sRow = rawInfo.stripOff + (cy0 + y) * stride, dRow = y * fw;
@@ -1550,6 +1684,7 @@
         }
       }
     } else {
+      u16 = new Uint16Array(fw * fh);
       for (let y = 0; y < fh; y++) for (let x = 0; x < fw; x++) u16[y * fw + x] = dv.getUint16(rawInfo.stripOff + ((cy0 + y) * rawInfo.w + (cx0 + x)) * 2, le) & 0x0fff;
     }
     baseWbR = rawInfo.wbR; baseWbB = rawInfo.wbB;
@@ -1888,7 +2023,7 @@
       e.preventDefault(); ov.classList.remove("show");
       const f = e.dataTransfer.files[0]; if (!f) return;
       const ln = f.name.toLowerCase();
-      if (ln.endsWith(".dng") || ln.endsWith(".raw")) f.arrayBuffer().then((b) => loadDngOrRaw(b, f.name));
+      if (ln.endsWith(".dng") || ln.endsWith(".pef") || ln.endsWith(".raw")) f.arrayBuffer().then((b) => loadDngOrRaw(b, f.name));
       else if (ln.endsWith(".k10")) f.arrayBuffer().then((b) => runExternalK10(b, f.name));
     });
 
