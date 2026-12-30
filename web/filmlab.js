@@ -37,7 +37,7 @@
   let filmicPower = true;
 
   let imgW = 968, imgH = 648, imgXPar = 0, imgYPar = 0;
-  let imgName = "IMGP1192.raw (full frame)";
+  let imgName = "IMGP1072.DNG (Daylily)";
   let fullRawState = null;
   let zoom11 = false;
   let baseWbR = 380, baseWbB = 424;
@@ -1686,6 +1686,7 @@
     wasm.prime_unpack_bayer12_be(tmpOff, imgW, imgH, 0, 0, imgW, imgH, (imgW * 3) >> 1);
     const sampleU16 = new Uint16Array(new Uint16Array(wasm.memory.buffer, wasm.prime_get_raw_buf(), imgW * imgH));
     fullRawState = { u16: sampleU16, w: imgW, h: imgH, name: sr.name || "sample_k10d_raw.bin", isSample: true };
+    imgName = fullRawState.name;
     zoom11 = false;
     baseWbR = sr.wb_r; baseWbB = sr.wb_b;
     $("slWbR").value = sr.wb_r; $("slWbB").value = sr.wb_b;
