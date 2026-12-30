@@ -2088,6 +2088,12 @@
       });
     }
 
+    cmdGenThumb(rawSdPath, thmSdPath) {
+      const esc = (s) => s.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      const lua = `if cam.mkdir then cam.mkdir('C:\\\\PENTH4X'); cam.mkdir('C:\\\\PENTH4X\\\\THM') end; local ok=cam.prime_load_raw('${esc(rawSdPath)}') and cam.lab_save_raw_thumb('${esc(thmSdPath)}'); print(ok and 'THM_OK' or 'THM_ERR')`;
+      return this.cmdSingle(lua, 15000);
+    }
+
     cmdConsole(line) {
       return this.withLock(async () => {
         this.drain();
@@ -2135,14 +2141,114 @@
     const dot = $("k10dDot"), dlgDot = $("k10dDlgDot"), btnLbl = $("k10dBtnLbl");
     const btnConn = $("btnK10dConnect"), btnDisc = $("btnK10dDisconnect");
     const dirIn = $("k10dDirInput"), fileList = $("k10dFileList"), btnRawOnly = $("btnK10dRawOnly");
+    const btnGenThumbs = $("btnK10dGenThumbs");
     const progWrap = $("k10dProgWrap"), progLbl = $("k10dProgLbl"), progStats = $("k10dProgStats"), progFill = $("k10dProgFill");
     const conLog = $("k10dConsoleLog"), conIn = $("k10dConsoleIn");
     const sendStatus = $("k10dSendStatus");
 
     let rawOnly = true;
     let lastDirEntries = [];
+    let cachedThmSet = new Set(); // uppercase filenames in C:\PENTH4X\THM (e.g. "IMGP8813.JPG")
+    const thumbUrlCache = new Map(); // fullPath -> objectURL
+    let thumbGen = 0; // bump to abort any in-flight thumbnail loop immediately
+    let thumbObs = null;
+    const thumbQueue = [];
+    let thumbWorkerActive = false;
     const cmdHist = [];
     let histPos = 0;
+
+    function revokeThumbCache() {
+      for (const u of thumbUrlCache.values()) { try { URL.revokeObjectURL(u); } catch (_) {} }
+      thumbUrlCache.clear();
+      cachedThmSet.clear();
+    }
+
+    function cancelThumbWork() {
+      thumbGen++;
+      thumbQueue.length = 0;
+      if (thumbObs) { thumbObs.disconnect(); thumbObs = null; }
+    }
+
+    function thmNameFor(fileName) {
+      const m = /^(.+)\.[^.]+$/.exec(fileName || "");
+      return m ? `${m[1].toUpperCase()}.JPG` : "";
+    }
+
+    function findThumbSource(curDir, item) {
+      const ext = (item.name.split(".").pop() || "").toLowerCase();
+      if (ext === "jpg" || ext === "jpeg") {
+        // Pull small JPEGs directly (avoid pulling multi-MB full JPEGs just for a contact sheet)
+        return item.size > 0 && item.size <= 350000 ? `${curDir}\\${item.name}` : null;
+      }
+      if (ext === "dng" || ext === "pef") {
+        const tn = thmNameFor(item.name);
+        if (tn && cachedThmSet.has(tn)) return `C:\\PENTH4X\\THM\\${tn}`;
+      }
+      return null;
+    }
+
+    async function pumpThumbQueue(gen) {
+      if (thumbWorkerActive) return;
+      thumbWorkerActive = true;
+      try {
+        while (thumbQueue.length && gen === thumbGen && k10dLink.connected && modal.classList.contains("open")) {
+          const job = thumbQueue.shift();
+          if (!job || !job.img.isConnected) continue;
+          const cached = thumbUrlCache.get(job.key);
+          if (cached) {
+            job.img.src = cached;
+            job.img.classList.add("loaded");
+            if (job.ph) job.ph.style.display = "none";
+            continue;
+          }
+          try {
+            let pullPath = job.thmPath;
+            if (!pullPath && job.allowGen) {
+              const tn = thmNameFor(job.name);
+              if (!tn) continue;
+              const targetThm = `C:\\PENTH4X\\THM\\${tn}`;
+              if (job.ph) job.ph.textContent = "rendering...";
+              const resp = await k10dLink.cmdGenThumb(job.key, targetThm);
+              if (gen !== thumbGen || !k10dLink.connected) break;
+              if (!resp || !resp.includes("THM_OK")) {
+                if (job.ph) job.ph.textContent = "no preview";
+                continue;
+              }
+              cachedThmSet.add(tn);
+              pullPath = targetThm;
+            }
+            if (!pullPath) continue;
+            const bytes = await k10dLink.cmdPull(pullPath, null);
+            if (gen !== thumbGen) break;
+            const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+            thumbUrlCache.set(job.key, url);
+            if (job.img.isConnected) {
+              job.img.src = url;
+              job.img.classList.add("loaded");
+              if (job.ph) job.ph.style.display = "none";
+            }
+          } catch (_) {
+            if (job.ph && job.ph.isConnected && !job.img.classList.contains("loaded")) {
+              job.ph.textContent = job.extLabel;
+            }
+          }
+        }
+      } finally {
+        thumbWorkerActive = false;
+      }
+    }
+
+    function enqueueThumb(job, gen) {
+      if (gen !== thumbGen || !k10dLink.connected) return;
+      if (thumbUrlCache.has(job.key)) {
+        job.img.src = thumbUrlCache.get(job.key);
+        job.img.classList.add("loaded");
+        if (job.ph) job.ph.style.display = "none";
+        return;
+      }
+      thumbQueue.push(job);
+      pumpThumbQueue(gen);
+    }
 
     function showNotice(msg, isErr = false) {
       if (!msg) { notice.classList.remove("show", "err"); notice.textContent = ""; return; }
@@ -2183,7 +2289,9 @@
       return `${n} B`;
     }
 
-    function renderFileList() {
+    function renderFileList(generateMissing = false) {
+      cancelThumbWork();
+      const myGen = thumbGen;
       fileList.innerHTML = "";
       if (!k10dLink.connected) {
         const d = document.createElement("div");
@@ -2193,60 +2301,136 @@
         return;
       }
       const curDir = (dirIn.value || "C:\\").replace(/[\\/]+$/, "") || "C:";
-      const items = lastDirEntries.filter((e) => {
-        if (e.isDir) return true;
+      const dirs = lastDirEntries.filter((e) => e.isDir).sort((a, b) => a.name.localeCompare(b.name));
+      const files = lastDirEntries.filter((e) => {
+        if (e.isDir) return false;
         if (!rawOnly) return true;
         const ln = e.name.toLowerCase();
         return ln.endsWith(".dng") || ln.endsWith(".pef") || ln.endsWith(".raw");
-      });
-      // Sort dirs first, then files newest/highest-numbered first
-      items.sort((a, b) => {
-        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return b.name.localeCompare(a.name);
-      });
-      if (curDir.length > 2) {
-        const up = document.createElement("div");
-        up.className = "k10d-file-row dir";
-        up.innerHTML = `<span>..</span><span class="sz">parent folder</span>`;
-        up.onclick = () => {
-          const idx = curDir.lastIndexOf("\\");
-          dirIn.value = idx > 2 ? curDir.slice(0, idx) : "C:\\";
-          refreshDir();
-        };
-        fileList.appendChild(up);
+      }).sort((a, b) => b.name.localeCompare(a.name));
+
+      if (curDir.length > 2 || dirs.length) {
+        const dirBar = document.createElement("div");
+        dirBar.className = "k10d-dirs";
+        if (curDir.length > 2) {
+          const up = document.createElement("div");
+          up.className = "k10d-dir-pill";
+          up.textContent = "↩ ..";
+          up.onclick = () => {
+            const idx = curDir.lastIndexOf("\\");
+            dirIn.value = idx > 2 ? curDir.slice(0, idx) : "C:\\";
+            refreshDir();
+          };
+          dirBar.appendChild(up);
+        }
+        for (const it of dirs) {
+          const pill = document.createElement("div");
+          pill.className = "k10d-dir-pill";
+          pill.textContent = `📁 ${it.name}`;
+          pill.onclick = () => { dirIn.value = `${curDir}\\${it.name}`; refreshDir(); };
+          dirBar.appendChild(pill);
+        }
+        fileList.appendChild(dirBar);
       }
-      if (!items.length) {
+
+      if (!files.length) {
         const d = document.createElement("div");
         d.className = "k10d-file-empty";
         d.textContent = rawOnly ? `No .DNG / .PEF files in ${curDir} (toggle "RAW only" to see all files).` : `Folder ${curDir} is empty.`;
         fileList.appendChild(d);
         return;
       }
-      for (const it of items) {
-        const row = document.createElement("div");
-        row.className = "k10d-file-row" + (it.isDir ? " dir" : "");
-        const fullPath = `${curDir}\\${it.name}`;
-        row.innerHTML = `<span>${it.isDir ? "📁 " : ""}${it.name}</span><span class="sz">${it.isDir ? "DIR" : formatBytes(it.size)}</span>`;
-        row.onclick = () => {
-          if (it.isDir) {
-            dirIn.value = fullPath;
-            refreshDir();
-          } else {
-            pullAndOpen(fullPath, it.name);
+
+      const grid = document.createElement("div");
+      grid.className = "k10d-grid";
+      const jobMap = new WeakMap();
+      if (typeof IntersectionObserver !== "undefined") {
+        thumbObs = new IntersectionObserver((entries) => {
+          for (const ent of entries) {
+            if (!ent.isIntersecting) continue;
+            const job = jobMap.get(ent.target);
+            if (job) {
+              thumbObs.unobserve(ent.target);
+              enqueueThumb(job, myGen);
+            }
           }
-        };
-        fileList.appendChild(row);
+        }, { root: fileList, rootMargin: "120px" });
       }
+
+      let missingCount = 0;
+      for (const it of files) {
+        const fullPath = `${curDir}\\${it.name}`;
+        const ext = (it.name.split(".").pop() || "").toUpperCase();
+        const isRaw = (ext === "DNG" || ext === "PEF");
+        const thmPath = findThumbSource(curDir, it);
+        if (isRaw && !thmPath && !thumbUrlCache.has(fullPath)) missingCount++;
+
+        const card = document.createElement("div");
+        card.className = "k10d-card";
+        card.title = `${fullPath} (${formatBytes(it.size)})`;
+
+        const tbox = document.createElement("div");
+        tbox.className = "k10d-thumb-box";
+        const img = document.createElement("img");
+        img.alt = it.name;
+        const ph = document.createElement("span");
+        ph.className = "k10d-thumb-ph";
+        ph.textContent = (thmPath || thumbUrlCache.has(fullPath)) ? "loading..." : (isRaw ? `${ext} · no thumb` : ext);
+        const badgeEl = document.createElement("span");
+        badgeEl.className = "k10d-thumb-ext" + (isRaw ? " raw" : "");
+        badgeEl.textContent = ext || "FILE";
+        tbox.appendChild(img);
+        tbox.appendChild(ph);
+        tbox.appendChild(badgeEl);
+
+        const meta = document.createElement("div");
+        meta.className = "k10d-card-meta";
+        const nm = document.createElement("span");
+        nm.className = "k10d-card-name";
+        nm.textContent = it.name;
+        const sz = document.createElement("span");
+        sz.className = "k10d-card-sz";
+        sz.textContent = formatBytes(it.size);
+        meta.appendChild(nm);
+        meta.appendChild(sz);
+
+        card.appendChild(tbox);
+        card.appendChild(meta);
+        card.onclick = () => pullAndOpen(fullPath, it.name);
+        grid.appendChild(card);
+
+        if (thumbUrlCache.has(fullPath)) {
+          img.src = thumbUrlCache.get(fullPath);
+          img.classList.add("loaded");
+          ph.style.display = "none";
+        } else if (thmPath || (generateMissing && isRaw)) {
+          const job = { key: fullPath, name: it.name, thmPath, allowGen: generateMissing && isRaw, img, ph, extLabel: ext };
+          if (thumbObs) { jobMap.set(card, job); thumbObs.observe(card); }
+          else enqueueThumb(job, myGen);
+        }
+      }
+      fileList.appendChild(grid);
+      btnGenThumbs.style.display = missingCount > 0 ? "" : "none";
+      if (missingCount > 0) btnGenThumbs.textContent = `gen thumbs (${missingCount})`;
     }
 
     async function refreshDir() {
       if (!k10dLink.connected) return;
+      cancelThumbWork();
       const dir = (dirIn.value || "C:\\DCIM\\100PENTX").trim();
       showNotice("");
       syncConnUI(true);
       try {
         lastDirEntries = await k10dLink.cmdLs(dir);
-        renderFileList();
+        // Also index cached PentH4X RAW thumbnails in C:\PENTH4X\THM (~5 ms, 1 round-trip)
+        cachedThmSet.clear();
+        try {
+          const thms = await k10dLink.cmdLs("C:\\PENTH4X\\THM");
+          for (const t of thms) {
+            if (!t.isDir && t.size > 0) cachedThmSet.add(t.name.toUpperCase());
+          }
+        } catch (_) { /* THM folder may not exist yet */ }
+        renderFileList(false);
       } catch (e) {
         showNotice(`!ls ${dir} failed: ${e.message}`, true);
       } finally {
@@ -2255,6 +2439,7 @@
     }
 
     async function pullAndOpen(sdPath, fileName) {
+      cancelThumbWork();
       const ln = fileName.toLowerCase();
       if (!ln.endsWith(".dng") && !ln.endsWith(".pef") && !ln.endsWith(".raw") && !ln.endsWith(".k10")) {
         showNotice(`Film Lab opens .DNG, .PEF, .RAW, or .K10 files (selected ${fileName}).`, false);
@@ -2356,8 +2541,10 @@
     }
 
     k10dLink.onDisconnect = () => {
+      cancelThumbWork();
+      revokeThumbCache();
       syncConnUI(false);
-      renderFileList();
+      renderFileList(false);
       appendConsole("[camera disconnected]");
     };
 
@@ -2366,14 +2553,16 @@
       const sup = K10DLink.detectSupport();
       if (!sup.ok) showNotice(sup.reason, true);
       else if (k10dLink.connected && !lastDirEntries.length) refreshDir();
+      else if (k10dLink.connected) renderFileList(false);
     };
-    $("btnK10dClose").onclick = () => modal.classList.remove("open");
-    modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
+    $("btnK10dClose").onclick = () => { cancelThumbWork(); modal.classList.remove("open"); };
+    modal.addEventListener("click", (e) => { if (e.target === modal) { cancelThumbWork(); modal.classList.remove("open"); } });
     btnConn.onclick = doConnect;
-    btnDisc.onclick = async () => { await k10dLink.disconnect(); syncConnUI(false); renderFileList(); };
+    btnDisc.onclick = async () => { cancelThumbWork(); revokeThumbCache(); await k10dLink.disconnect(); syncConnUI(false); renderFileList(false); };
     $("btnK10dRefresh").onclick = refreshDir;
+    btnGenThumbs.onclick = () => renderFileList(true);
     dirIn.addEventListener("keydown", (e) => { if (e.key === "Enter") refreshDir(); });
-    btnRawOnly.onclick = () => { rawOnly = !rawOnly; btnRawOnly.classList.toggle("active", rawOnly); renderFileList(); };
+    btnRawOnly.onclick = () => { rawOnly = !rawOnly; btnRawOnly.classList.toggle("active", rawOnly); renderFileList(false); };
 
     $("k10dTabs").addEventListener("click", (e) => {
       const tab = e.target.dataset && e.target.dataset.ktab;

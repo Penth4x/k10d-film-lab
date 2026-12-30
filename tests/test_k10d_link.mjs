@@ -116,6 +116,8 @@ function makeSimCamera() {
         pushTx(Buffer.from("OK: UI reloaded\r\n"));
       } else if (line === "=cam.model()") {
         pushTx(Buffer.from("PENTAX K10D\r\n"));
+      } else if (line.includes("lab_save_raw_thumb")) {
+        pushTx(Buffer.from("THM_OK\r\n"));
       } else {
         pushTx(Buffer.from(`ERR: unknown ${line}\r\n`));
       }
@@ -204,6 +206,7 @@ async function runSuite(mode) {
 
   assert.match(await link.cmdConsole("!diag"), /=== END DIAG ===/);
   assert.equal(await link.cmdConsole("=cam.model()"), "PENTAX K10D");
+  assert.equal(await link.cmdGenThumb("C:\\DCIM\\100PENTX\\IMGP8813.PEF", "C:\\PENTH4X\\THM\\IMGP8813.JPG"), "THM_OK");
   await link.disconnect();
 }
 
