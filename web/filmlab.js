@@ -2197,8 +2197,16 @@
       let best = null;
       let needIfdAt = 0;
       const consider = (off, len) => {
-        if (off > 0 && len >= 256 && len <= 524288) {
-          if (!best || (len <= 262144 && (best.len > 262144 || len > best.len))) best = { off: baseOff + off, len };
+        if (off > 0 && len >= 256 && len <= 2097152) {
+          // Prefer crisp contact-sheet thumbs (<= 131072 B: pick largest in range so 640x480 beats tiny 160x120);
+          // if all previews exceed 131072 B (e.g. 688 KB 1824x1216 IFD1 previews), pick the smallest to save USB time.
+          if (!best) {
+            best = { off: baseOff + off, len };
+          } else if (len <= 131072) {
+            if (best.len > 131072 || len > best.len) best = { off: baseOff + off, len };
+          } else if (best.len > 131072 && len < best.len) {
+            best = { off: baseOff + off, len };
+          }
         }
       };
       const scanIfd = (ifdOff, depth) => {
@@ -2227,7 +2235,8 @@
         if (jOff && jLen) consider(jOff, jLen);
         if ((comp === 6 || comp === 7) && sOff && sLen) consider(sOff, sLen);
         for (const so of subIfds) scanIfd(so, depth + 1);
-        // Check Pentax MakerNote inside ExifIFD for PreviewImageStart(0x0003) / Length(0x0002)
+        // Check Pentax MakerNote inside ExifIFD for PreviewImageLength(0x0003) / PreviewImageStart(0x0004)
+        // (0x0002 is PreviewImageSize WxH, NOT byte length — verified against K10D stock exif_makernote_visitor.c)
         if (exifOff >= 8 && exifOff + 2 <= u8.byteLength) {
           const ec = dv.getUint16(exifOff, le);
           if (exifOff + 2 + ec * 12 <= u8.byteLength) {
@@ -2248,8 +2257,8 @@
                     for (let j = 0; j < mc && mIfd + 2 + (j + 1) * 12 <= u8.byteLength; j++) {
                       const me = mIfd + 2 + j * 12;
                       const mt = dv.getUint16(me, mLe), mv = dv.getUint32(me + 8, mLe);
-                      if (mt === 0x0002) pLen = mv;
-                      else if (mt === 0x0003) pOff = mBase + mv;
+                      if (mt === 0x0003) pLen = mv;
+                      else if (mt === 0x0004) pOff = mBase + mv;
                     }
                     if (pOff && pLen) consider(pOff, pLen);
                   }
@@ -2273,12 +2282,12 @@
     async function pullEmbeddedThumb(sdPath, fileName) {
       if (!pullRangeSupported) return null;
       const ext = (fileName.split(".").pop() || "").toLowerCase();
-      const hdrLen = (ext === "jpg" || ext === "jpeg") ? 65536 : 8192;
+      const hdrLen = (ext === "jpg" || ext === "jpeg") ? 65536 : 16384;
       let hdr;
       try {
         hdr = await k10dLink.cmdPullRange(sdPath, 0, hdrLen);
       } catch (e) {
-        if (e && /syntax|unknown|ERR:/i.test(e.message || "")) pullRangeSupported = false;
+        if (e && /unexpected symbol|syntax|unknown command/i.test(e.message || "")) pullRangeSupported = false;
         return null;
       }
       if (!hdr || hdr.byteLength < 16) return null;
@@ -2324,7 +2333,7 @@
             const e = 2 + i * 12, tag = idv.getUint16(e, le), v = idv.getUint32(e + 8, le);
             if (tag === 0x0201) jOff = v; else if (tag === 0x0202) jLen = v;
           }
-          found = (jOff > 0 && jLen >= 256 && jLen <= 524288) ? { off: jOff, len: jLen } : null;
+          found = (jOff > 0 && jLen >= 256 && jLen <= 2097152) ? { off: jOff, len: jLen } : null;
         } else {
           found = null;
         }

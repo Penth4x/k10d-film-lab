@@ -230,4 +230,82 @@ async function runSuite(mode) {
 
 await runSuite("WebSerial");
 await runSuite("WebUSB");
-console.log("PASS: K10D USB Camera Link (WebSerial + WebUSB protocol & feature detection)");
+
+// 3. Embedded TIFF preview/thumbnail locator (IFD1, Pentax AOC MakerNote 0x0003/0x0004, size preference, EOF IFD1)
+{
+  const fnMatch = src.match(/function findEmbeddedJpegInTiff[\s\S]*?^\s{4}\}/m);
+  assert(fnMatch, "Could not locate findEmbeddedJpegInTiff in web/filmlab.js");
+  const findEmbeddedJpegInTiff = new Function(fnMatch[0] + "; return findEmbeddedJpegInTiff;")();
+
+  const wr16 = (dv, o, v) => dv.setUint16(o, v, false);
+  const wr32 = (dv, o, v) => dv.setUint32(o, v, false);
+  const wrEnt = (dv, o, tag, typ, cnt, val) => {
+    wr16(dv, o, tag); wr16(dv, o + 2, typ); wr32(dv, o + 4, cnt);
+    if (typ === 3 && cnt === 1) { wr16(dv, o + 8, val); wr16(dv, o + 10, 0); }
+    else wr32(dv, o + 8, val);
+  };
+
+  // (a) K10D 1824x1216 688 KB IFD1 preview (exceeds old 512 KB cap, must be found!)
+  {
+    const buf = new Uint8Array(2048);
+    const dv = new DataView(buf.buffer);
+    wr16(dv, 0, 0x4d4d); wr16(dv, 2, 42); wr32(dv, 4, 8);
+    wr16(dv, 8, 1); wrEnt(dv, 10, 0x0103, 3, 1, 1); wr32(dv, 22, 100);
+    wr16(dv, 100, 3);
+    wrEnt(dv, 102, 0x0103, 3, 1, 6);
+    wrEnt(dv, 114, 0x0201, 4, 1, 1024);
+    wrEnt(dv, 126, 0x0202, 4, 1, 688357);
+    wr32(dv, 138, 0);
+    const r = findEmbeddedJpegInTiff(buf, 0);
+    assert.deepEqual(r, { off: 1024, len: 688357 });
+  }
+
+  // (b) Multi-preview TIFF: tiny 6 KB thumb + 28 KB 640x480 + 700 KB large -> picks 28 KB crisp thumb
+  {
+    const buf = new Uint8Array(2048);
+    const dv = new DataView(buf.buffer);
+    wr16(dv, 0, 0x4d4d); wr16(dv, 2, 42); wr32(dv, 4, 8);
+    wr16(dv, 8, 2); wrEnt(dv, 10, 0x0201, 4, 1, 2000); wrEnt(dv, 22, 0x0202, 4, 1, 6000); wr32(dv, 34, 100);
+    wr16(dv, 100, 2); wrEnt(dv, 102, 0x0201, 4, 1, 10000); wrEnt(dv, 114, 0x0202, 4, 1, 700000); wr32(dv, 126, 200);
+    wr16(dv, 200, 2); wrEnt(dv, 202, 0x0201, 4, 1, 800000); wrEnt(dv, 214, 0x0202, 4, 1, 28416); wr32(dv, 226, 0);
+    assert.deepEqual(findEmbeddedJpegInTiff(buf, 0), { off: 800000, len: 28416 });
+  }
+
+  // (c) Multi-preview TIFF with only large previews (1.8 MB + 688 KB) -> picks smaller 688 KB
+  {
+    const buf = new Uint8Array(2048);
+    const dv = new DataView(buf.buffer);
+    wr16(dv, 0, 0x4d4d); wr16(dv, 2, 42); wr32(dv, 4, 8);
+    wr16(dv, 8, 2); wrEnt(dv, 10, 0x0201, 4, 1, 2000); wrEnt(dv, 22, 0x0202, 4, 1, 1800000); wr32(dv, 34, 100);
+    wr16(dv, 100, 2); wrEnt(dv, 102, 0x0201, 4, 1, 2000000); wrEnt(dv, 114, 0x0202, 4, 1, 688357); wr32(dv, 126, 0);
+    assert.deepEqual(findEmbeddedJpegInTiff(buf, 0), { off: 2000000, len: 688357 });
+  }
+
+  // (d) Stock Pentax AOC\0MM MakerNote: 0x0002=PreviewImageSize(WxH), 0x0003=Length, 0x0004=Start
+  {
+    const buf = new Uint8Array(2048);
+    const dv = new DataView(buf.buffer);
+    wr16(dv, 0, 0x4d4d); wr16(dv, 2, 42); wr32(dv, 4, 8);
+    wr16(dv, 8, 1); wrEnt(dv, 10, 0x8769, 4, 1, 100); wr32(dv, 22, 0);
+    // ExifIFD @ 100 with MakerNote (0x927C) @ 200
+    wr16(dv, 100, 1); wrEnt(dv, 102, 0x927c, 7, 128, 200); wr32(dv, 114, 0);
+    // AOC\0MM @ 200, IFD @ 206
+    buf.set([0x41, 0x4f, 0x43, 0x00, 0x4d, 0x4d], 200);
+    wr16(dv, 206, 3);
+    wrEnt(dv, 208, 0x0002, 3, 2, (640 << 16) | 480); // PreviewImageSize = 640x480
+    wrEnt(dv, 220, 0x0003, 4, 1, 32768);             // PreviewImageLength = 32768
+    wrEnt(dv, 232, 0x0004, 4, 1, 4096);              // PreviewImageStart = 4096
+    assert.deepEqual(findEmbeddedJpegInTiff(buf, 0), { off: 4096, len: 32768 });
+  }
+
+  // (e) EOF IFD1 beyond header window -> returns { needIfdAt, le }
+  {
+    const buf = new Uint8Array(256);
+    const dv = new DataView(buf.buffer);
+    wr16(dv, 0, 0x4d4d); wr16(dv, 2, 42); wr32(dv, 4, 8);
+    wr16(dv, 8, 1); wrEnt(dv, 10, 0x0103, 3, 1, 1); wr32(dv, 22, 15493632);
+    assert.deepEqual(findEmbeddedJpegInTiff(buf, 0), { needIfdAt: 15493632, le: false });
+  }
+}
+
+console.log("PASS: K10D USB Camera Link (WebSerial + WebUSB + embedded TIFF thumbnail parser)");
