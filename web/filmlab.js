@@ -2088,9 +2088,25 @@
       });
     }
 
+    cmdPullRange(sdPath, offset, length) {
+      return this.withLock(async () => {
+        this.drain();
+        await this.writeLine(`!pullrange ${sdPath} ${offset} ${length}`);
+        const hdr = await this.readLine(10000);
+        if (!hdr.startsWith("OK ")) throw new Error(hdr || "ERR: !pullrange failed");
+        const nbytes = parseInt(hdr.split(/\s+/)[1], 10);
+        if (!Number.isFinite(nbytes) || nbytes < 0) throw new Error(`Invalid !pullrange size: ${hdr}`);
+        const data = nbytes > 0 ? await this.readExact(nbytes, null, 15000) : new Uint8Array(0);
+        await this.readLine(5000); // trailing \r\n
+        const end = (await this.readLine(5000)).trim();
+        if (end !== "END") throw new Error(`Expected END after !pullrange, got: ${end}`);
+        return data;
+      });
+    }
+
     cmdGenThumb(rawSdPath, thmSdPath) {
       const esc = (s) => s.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-      const lua = `if cam.mkdir then cam.mkdir('C:\\\\PENTH4X'); cam.mkdir('C:\\\\PENTH4X\\\\THM') end; local ok=cam.prime_load_raw('${esc(rawSdPath)}') and cam.lab_save_raw_thumb('${esc(thmSdPath)}'); print(ok and 'THM_OK' or 'THM_ERR')`;
+      const lua = `local rok=cam.prime_load_raw('${esc(rawSdPath)}'); if not rok then print('THM_ERR'); return end; if cam.lab_embed_raw_thumb then local ok,n=cam.lab_embed_raw_thumb('${esc(rawSdPath)}'); print(ok and ('THM_EMBED '..tostring(n or 0)) or 'THM_ERR') else if cam.mkdir then cam.mkdir('C:\\\\PENTH4X'); cam.mkdir('C:\\\\PENTH4X\\\\THM') end; local ok=cam.lab_save_raw_thumb('${esc(thmSdPath)}'); print(ok and 'THM_OK' or 'THM_ERR') end`;
       return this.cmdSingle(lua, 15000);
     }
 
@@ -2151,7 +2167,9 @@
     let lastDirEntries = [];
     let selectedFile = null; // { fullPath, name, size, card }
     let cachedThmSet = new Set(); // uppercase filenames in C:\PENTH4X\THM (e.g. "IMGP8813.JPG")
+    let pullRangeSupported = true;
     const thumbUrlCache = new Map(); // fullPath -> objectURL
+    const noEmbeddedThumbSet = new Set(); // RAWs verified via !pullrange to have no embedded thumb yet
     let thumbGen = 0; // bump to abort any in-flight thumbnail loop immediately
     let thumbObs = null;
     const thumbQueue = [];
@@ -2163,6 +2181,161 @@
       for (const u of thumbUrlCache.values()) { try { URL.revokeObjectURL(u); } catch (_) {} }
       thumbUrlCache.clear();
       cachedThmSet.clear();
+      noEmbeddedThumbSet.clear();
+      pullRangeSupported = true;
+    }
+
+    /* Parse TIFF (MM/II) IFD0/IFD1/SubIFD/Pentax MakerNote for an embedded JPEG preview.
+     * Returns { off, len } if found inside or referenced by hdr, { needIfdAt } if IFD1 is beyond hdr, or null. */
+    function findEmbeddedJpegInTiff(u8, baseOff = 0) {
+      if (!u8 || u8.byteLength < 16) return null;
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const sig = dv.getUint16(0, false);
+      const le = sig === 0x4949;
+      if (!le && sig !== 0x4d4d) return null;
+      if (dv.getUint16(2, le) !== 42) return null;
+      let best = null;
+      let needIfdAt = 0;
+      const consider = (off, len) => {
+        if (off > 0 && len >= 256 && len <= 524288) {
+          if (!best || (len <= 262144 && (best.len > 262144 || len > best.len))) best = { off: baseOff + off, len };
+        }
+      };
+      const scanIfd = (ifdOff, depth) => {
+        if (depth > 3 || ifdOff < 8 || ifdOff + 2 > u8.byteLength) return 0;
+        const cnt = dv.getUint16(ifdOff, le);
+        if (ifdOff + 2 + cnt * 12 + 4 > u8.byteLength) return 0;
+        let jOff = 0, jLen = 0, sOff = 0, sLen = 0, comp = 0, exifOff = 0;
+        const subIfds = [];
+        for (let i = 0; i < cnt; i++) {
+          const e = ifdOff + 2 + i * 12;
+          const tag = dv.getUint16(e, le), typ = dv.getUint16(e + 2, le), n = dv.getUint32(e + 4, le);
+          const v32 = (typ === 3 && n === 1) ? dv.getUint16(e + 8, le) : dv.getUint32(e + 8, le);
+          if (tag === 0x0103) comp = v32;
+          else if (tag === 0x0201) jOff = v32;
+          else if (tag === 0x0202) jLen = v32;
+          else if (tag === 0x0111 && n === 1) sOff = v32;
+          else if (tag === 0x0117 && n === 1) sLen = v32;
+          else if (tag === 0x8769) exifOff = v32;
+          else if (tag === 0x014a) {
+            if (n === 1) subIfds.push(v32);
+            else if (v32 + n * 4 <= u8.byteLength) {
+              for (let k = 0; k < Math.min(n, 4); k++) subIfds.push(dv.getUint32(v32 + k * 4, le));
+            }
+          }
+        }
+        if (jOff && jLen) consider(jOff, jLen);
+        if ((comp === 6 || comp === 7) && sOff && sLen) consider(sOff, sLen);
+        for (const so of subIfds) scanIfd(so, depth + 1);
+        // Check Pentax MakerNote inside ExifIFD for PreviewImageStart(0x0003) / Length(0x0002)
+        if (exifOff >= 8 && exifOff + 2 <= u8.byteLength) {
+          const ec = dv.getUint16(exifOff, le);
+          if (exifOff + 2 + ec * 12 <= u8.byteLength) {
+            for (let i = 0; i < ec; i++) {
+              const e = exifOff + 2 + i * 12;
+              if (dv.getUint16(e, le) === 0x927c) {
+                const mo = dv.getUint32(e + 8, le), mlen = dv.getUint32(e + 4, le);
+                if (mo > 0 && mo + 12 <= u8.byteLength) {
+                  let mIfd = 0, mLe = le, mBase = 0;
+                  if (u8[mo] === 0x41 && u8[mo + 1] === 0x4f && u8[mo + 2] === 0x43 && u8[mo + 3] === 0) {
+                    mLe = (u8[mo + 4] === 0x49 && u8[mo + 5] === 0x49); mIfd = mo + 6; mBase = 0;
+                  } else if (u8[mo] === 0x50 && u8[mo + 1] === 0x45 && u8[mo + 2] === 0x4e && u8[mo + 3] === 0x54) {
+                    mLe = (u8[mo + 8] === 0x49 && u8[mo + 9] === 0x49); mIfd = mo + 10; mBase = mo;
+                  }
+                  if (mIfd && mIfd + 2 <= u8.byteLength && mlen >= 16) {
+                    const mc = dv.getUint16(mIfd, mLe);
+                    let pOff = 0, pLen = 0;
+                    for (let j = 0; j < mc && mIfd + 2 + (j + 1) * 12 <= u8.byteLength; j++) {
+                      const me = mIfd + 2 + j * 12;
+                      const mt = dv.getUint16(me, mLe), mv = dv.getUint32(me + 8, mLe);
+                      if (mt === 0x0002) pLen = mv;
+                      else if (mt === 0x0003) pOff = mBase + mv;
+                    }
+                    if (pOff && pLen) consider(pOff, pLen);
+                  }
+                }
+              }
+            }
+          }
+        }
+        return dv.getUint32(ifdOff + 2 + cnt * 12, le);
+      };
+      let cur = dv.getUint32(4, le);
+      for (let step = 0; step < 4 && cur > 0; step++) {
+        if (cur + 2 > u8.byteLength) { if (!best && !needIfdAt) needIfdAt = cur; break; }
+        cur = scanIfd(cur, 0);
+      }
+      if (best) return best;
+      if (needIfdAt) return { needIfdAt, le };
+      return null;
+    }
+
+    async function pullEmbeddedThumb(sdPath, fileName) {
+      if (!pullRangeSupported) return null;
+      const ext = (fileName.split(".").pop() || "").toLowerCase();
+      const hdrLen = (ext === "jpg" || ext === "jpeg") ? 65536 : 8192;
+      let hdr;
+      try {
+        hdr = await k10dLink.cmdPullRange(sdPath, 0, hdrLen);
+      } catch (e) {
+        if (e && /syntax|unknown|ERR:/i.test(e.message || "")) pullRangeSupported = false;
+        return null;
+      }
+      if (!hdr || hdr.byteLength < 16) return null;
+      if (ext === "jpg" || ext === "jpeg") {
+        // Parse EXIF APP1 (FF E1 "Exif\0\0") for IFD1 embedded JPEG thumbnail
+        if (hdr[0] === 0xff && hdr[1] === 0xd8) {
+          let pos = 2;
+          while (pos + 4 < hdr.byteLength && hdr[pos] === 0xff) {
+            const mk = hdr[pos + 1];
+            if (mk === 0xda || mk === 0xd9) break;
+            const segLen = (hdr[pos + 2] << 8) | hdr[pos + 3];
+            if (mk === 0xe1 && pos + 10 < hdr.byteLength &&
+                hdr[pos + 4] === 0x45 && hdr[pos + 5] === 0x78 && hdr[pos + 6] === 0x69 && hdr[pos + 7] === 0x66) {
+              const tiffStart = pos + 10;
+              const tiffEnd = Math.min(hdr.byteLength, pos + 2 + segLen);
+              const found = findEmbeddedJpegInTiff(hdr.subarray(tiffStart, tiffEnd), tiffStart);
+              if (found && found.off && found.len) {
+                if (found.off + found.len <= hdr.byteLength) {
+                  const sl = hdr.subarray(found.off, found.off + found.len);
+                  if (sl[0] === 0xff && sl[1] === 0xd8) return sl;
+                } else {
+                  const jb = await k10dLink.cmdPullRange(sdPath, found.off, found.len);
+                  if (jb && jb.byteLength >= 128 && jb[0] === 0xff && jb[1] === 0xd8) return jb;
+                }
+              }
+            }
+            pos += 2 + Math.max(2, segLen);
+          }
+        }
+        return null;
+      }
+      // TIFF-based RAW (.DNG / .PEF): check IFD0/IFD1/SubIFD/MakerNote
+      let found = findEmbeddedJpegInTiff(hdr, 0);
+      if (found && found.needIfdAt) {
+        // EOF IFD1 (non-PentH4X TIFF): fetch 256 B of IFD1 and read tags 0x0201 / 0x0202
+        const ifdBytes = await k10dLink.cmdPullRange(sdPath, found.needIfdAt, 256);
+        if (ifdBytes && ifdBytes.byteLength >= 26) {
+          const idv = new DataView(ifdBytes.buffer, ifdBytes.byteOffset, ifdBytes.byteLength);
+          const le = found.le;
+          const cnt = idv.getUint16(0, le);
+          let jOff = 0, jLen = 0;
+          for (let i = 0; i < cnt && 2 + (i + 1) * 12 <= ifdBytes.byteLength; i++) {
+            const e = 2 + i * 12, tag = idv.getUint16(e, le), v = idv.getUint32(e + 8, le);
+            if (tag === 0x0201) jOff = v; else if (tag === 0x0202) jLen = v;
+          }
+          found = (jOff > 0 && jLen >= 256 && jLen <= 524288) ? { off: jOff, len: jLen } : null;
+        } else {
+          found = null;
+        }
+      }
+      if (!found || !found.off || !found.len) return null;
+      if (found.off + found.len <= hdr.byteLength) {
+        const sl = hdr.subarray(found.off, found.off + found.len);
+        return (sl[0] === 0xff && sl[1] === 0xd8) ? sl : null;
+      }
+      const jb = await k10dLink.cmdPullRange(sdPath, found.off, found.len);
+      return (jb && jb.byteLength >= 128 && jb[0] === 0xff && jb[1] === 0xd8) ? jb : null;
     }
 
     function cancelThumbWork() {
@@ -2204,24 +2377,41 @@
             continue;
           }
           try {
+            let bytes = null;
             let pullPath = job.thmPath;
-            if (!pullPath && job.allowGen) {
+            if (pullPath) {
+              bytes = await k10dLink.cmdPull(pullPath, null);
+            } else if (job.tryEmbedded && pullRangeSupported && !noEmbeddedThumbSet.has(job.key)) {
+              bytes = await pullEmbeddedThumb(job.key, job.name);
+              if (gen !== thumbGen || !k10dLink.connected) break;
+              if (!bytes && job.isRaw && pullRangeSupported) {
+                noEmbeddedThumbSet.add(job.key);
+                updateGenThumbsBtn();
+              }
+            }
+            if (!bytes && job.allowGen && job.isRaw) {
               const tn = thmNameFor(job.name);
-              if (!tn) continue;
-              const targetThm = `C:\\PENTH4X\\THM\\${tn}`;
-              if (job.ph) job.ph.textContent = "rendering...";
+              const targetThm = tn ? `C:\\PENTH4X\\THM\\${tn}` : "";
+              if (job.ph) job.ph.textContent = "embedding...";
               const resp = await k10dLink.cmdGenThumb(job.key, targetThm);
               if (gen !== thumbGen || !k10dLink.connected) break;
-              if (!resp || !resp.includes("THM_OK")) {
+              if (resp && resp.includes("THM_EMBED")) {
+                noEmbeddedThumbSet.delete(job.key);
+                bytes = await pullEmbeddedThumb(job.key, job.name);
+              } else if (resp && resp.includes("THM_OK") && targetThm) {
+                cachedThmSet.add(tn);
+                bytes = await k10dLink.cmdPull(targetThm, null);
+              } else {
                 if (job.ph) job.ph.textContent = "no preview";
                 continue;
               }
-              cachedThmSet.add(tn);
-              pullPath = targetThm;
             }
-            if (!pullPath) continue;
-            const bytes = await k10dLink.cmdPull(pullPath, null);
-            if (gen !== thumbGen) break;
+            if (!bytes || gen !== thumbGen) {
+              if (job.ph && job.ph.isConnected && !job.img.classList.contains("loaded")) {
+                job.ph.textContent = job.isRaw ? `${job.extLabel} · no thumb` : job.extLabel;
+              }
+              continue;
+            }
             const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
             thumbUrlCache.set(job.key, url);
             if (job.img.isConnected) {
@@ -2229,6 +2419,7 @@
               job.img.classList.add("loaded");
               if (job.ph) job.ph.style.display = "none";
             }
+            updateGenThumbsBtn();
           } catch (_) {
             if (job.ph && job.ph.isConnected && !job.img.classList.contains("loaded")) {
               job.ph.textContent = job.extLabel;
@@ -2308,6 +2499,22 @@
       }
     }
 
+    function updateGenThumbsBtn() {
+      const curDir = (dirIn.value || "C:\\").replace(/[\\/]+$/, "") || "C:";
+      let missing = 0;
+      for (const it of lastDirEntries) {
+        if (it.isDir) continue;
+        const ext = (it.name.split(".").pop() || "").toUpperCase();
+        if (ext !== "DNG" && ext !== "PEF") continue;
+        const fullPath = `${curDir}\\${it.name}`;
+        if (thumbUrlCache.has(fullPath)) continue;
+        if (findThumbSource(curDir, it)) continue;
+        if (noEmbeddedThumbSet.has(fullPath) || !pullRangeSupported || (it.size > 0 && it.size <= 15495000)) missing++;
+      }
+      btnGenThumbs.style.display = missing > 0 ? "" : "none";
+      if (missing > 0) btnGenThumbs.textContent = `embed thumbs (${missing})`;
+    }
+
     function renderFileList(generateMissing = false) {
       cancelThumbWork();
       setSelection(null);
@@ -2377,13 +2584,13 @@
         }, { root: fileList, rootMargin: "120px" });
       }
 
-      let missingCount = 0;
       for (const it of files) {
         const fullPath = `${curDir}\\${it.name}`;
         const ext = (it.name.split(".").pop() || "").toUpperCase();
         const isRaw = (ext === "DNG" || ext === "PEF");
+        const isJpg = (ext === "JPG" || ext === "JPEG");
         const thmPath = findThumbSource(curDir, it);
-        if (isRaw && !thmPath && !thumbUrlCache.has(fullPath)) missingCount++;
+        const tryEmbedded = !thmPath && pullRangeSupported && (isRaw || isJpg) && !noEmbeddedThumbSet.has(fullPath);
 
         const card = document.createElement("div");
         card.className = "k10d-card";
@@ -2395,7 +2602,7 @@
         img.alt = it.name;
         const ph = document.createElement("span");
         ph.className = "k10d-thumb-ph";
-        ph.textContent = (thmPath || thumbUrlCache.has(fullPath)) ? "loading..." : (isRaw ? `${ext} · no thumb` : ext);
+        ph.textContent = (thmPath || tryEmbedded || thumbUrlCache.has(fullPath)) ? "loading..." : (isRaw ? `${ext} · no thumb` : ext);
         const badgeEl = document.createElement("span");
         badgeEl.className = "k10d-thumb-ext" + (isRaw ? " raw" : "");
         badgeEl.textContent = ext || "FILE";
@@ -2427,15 +2634,14 @@
           img.src = thumbUrlCache.get(fullPath);
           img.classList.add("loaded");
           ph.style.display = "none";
-        } else if (thmPath || (generateMissing && isRaw)) {
-          const job = { key: fullPath, name: it.name, thmPath, allowGen: generateMissing && isRaw, img, ph, extLabel: ext };
+        } else if (thmPath || tryEmbedded || (generateMissing && isRaw)) {
+          const job = { key: fullPath, name: it.name, thmPath, tryEmbedded, isRaw, allowGen: generateMissing && isRaw, img, ph, extLabel: ext };
           if (thumbObs) { jobMap.set(card, job); thumbObs.observe(card); }
           else enqueueThumb(job, myGen);
         }
       }
       fileList.appendChild(grid);
-      btnGenThumbs.style.display = missingCount > 0 ? "" : "none";
-      if (missingCount > 0) btnGenThumbs.textContent = `gen thumbs (${missingCount})`;
+      updateGenThumbsBtn();
     }
 
     async function refreshDir() {

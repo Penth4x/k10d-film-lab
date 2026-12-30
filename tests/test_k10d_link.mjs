@@ -101,6 +101,17 @@ function makeSimCamera() {
         pushTx(Buffer.from("=== K10D DIAG ===\r\nTASKS: OK\r\n=== END DIAG ===\r\n"));
       } else if (line === "!ls C:\\DCIM\\100PENTX") {
         pushTx(Buffer.from("OK 3 C:\\DCIM\\100PENTX\r\n<DIR>   SUB\r\n 262144 IMGP8813.PEF\r\n 102400 IMGP8812.JPG\r\nEND\r\n"));
+      } else if (line.startsWith("!pullrange ")) {
+        const [, p, offS, lenS] = line.split(" ");
+        const off = parseInt(offS, 10), len = parseInt(lenS, 10);
+        const srcBuf = (p === "C:\\DCIM\\100PENTX\\IMGP8813.PEF") ? rawPayload : new Uint8Array(0);
+        const avail = off < srcBuf.length ? srcBuf.length - off : 0;
+        const take = Math.min(len, avail);
+        pushTx(Buffer.concat([
+          Buffer.from(`OK ${take}\r\n`),
+          Buffer.from(srcBuf.subarray(off, off + take)),
+          Buffer.from("\r\nEND\r\n"),
+        ]));
       } else if (line === "!pull C:\\DCIM\\100PENTX\\IMGP8813.PEF") {
         pushTx(Buffer.concat([
           Buffer.from(`OK ${rawPayload.length}\r\n`),
@@ -116,6 +127,8 @@ function makeSimCamera() {
         pushTx(Buffer.from("OK: UI reloaded\r\n"));
       } else if (line === "=cam.model()") {
         pushTx(Buffer.from("PENTAX K10D\r\n"));
+      } else if (line.includes("lab_embed_raw_thumb")) {
+        pushTx(Buffer.from("THM_EMBED 28416\r\n"));
       } else if (line.includes("lab_save_raw_thumb")) {
         pushTx(Buffer.from("THM_OK\r\n"));
       } else {
@@ -206,7 +219,12 @@ async function runSuite(mode) {
 
   assert.match(await link.cmdConsole("!diag"), /=== END DIAG ===/);
   assert.equal(await link.cmdConsole("=cam.model()"), "PENTAX K10D");
-  assert.equal(await link.cmdGenThumb("C:\\DCIM\\100PENTX\\IMGP8813.PEF", "C:\\PENTH4X\\THM\\IMGP8813.JPG"), "THM_OK");
+  const rng = await link.cmdPullRange("C:\\DCIM\\100PENTX\\IMGP8813.PEF", 1000, 4096);
+  assert.equal(rng.length, 4096);
+  assert(Buffer.from(rng).equals(Buffer.from(sim.rawPayload.subarray(1000, 5096))));
+  const rngEof = await link.cmdPullRange("C:\\DCIM\\100PENTX\\IMGP8813.PEF", 999999, 64);
+  assert.equal(rngEof.length, 0);
+  assert.match(await link.cmdGenThumb("C:\\DCIM\\100PENTX\\IMGP8813.PEF", "C:\\PENTH4X\\THM\\IMGP8813.JPG"), /^THM_EMBED /);
   await link.disconnect();
 }
 
