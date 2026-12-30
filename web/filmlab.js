@@ -1703,15 +1703,20 @@
     return `${(name || "RECIPE").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8) || "RECIPE"}.${ext}`;
   }
 
-  /* Export literally saves the exact K10F v3 byte buffer that WASM just executed! */
-  function exportK10Binary() {
+  /* Build the exact K10F v3 byte buffer that WASM just executed + FAT 8.3 filename */
+  function buildK10Export() {
     if (!lastCompiledK10) renderPipeline(false);
     const activeFilms = pipeInstances.filter((x) => x.type === "film" && x.on);
     const pr = activeFilms.length ? findPresetById(activeFilms[0].p.presetId) : (activePreset || db.presets[0]);
     const BW_TAGS = ["", "Y8", "O21", "R25", "G11", "B47"];
     const bwIdx = activeFilms.reduce((acc, x) => ((x.p.bwFilter | 0) > 0 ? (x.p.bwFilter | 0) : acc), 0);
     const fnameBase = (bwIdx >= 1 && bwIdx <= 5) ? `${pr.name.replace(/[^A-Za-z0-9]/g, "").slice(0, 5)}${BW_TAGS[bwIdx]}` : pr.name;
-    downloadBlob(new Blob([lastCompiledK10], { type: "application/octet-stream" }), fat83Name(fnameBase, "K10"));
+    return { bytes: lastCompiledK10, filename: fat83Name(fnameBase, "K10") };
+  }
+
+  function exportK10Binary() {
+    const { bytes, filename } = buildK10Export();
+    downloadBlob(new Blob([bytes], { type: "application/octet-stream" }), filename);
   }
 
   /* Run any dropped .K10 binary directly through prime_isp_exec_k10 for round-trip parity verification */
@@ -1742,15 +1747,16 @@
     getActiveRgba: () => activeRgbaCache,
   };
 
-  function exportLuaRecipe() {
+  function buildLuaExport() {
     const activeFilms = pipeInstances.filter((x) => x.type === "film" && x.on);
     const pr = activeFilms.length ? findPresetById(activeFilms[0].p.presetId) : (activePreset || db.presets[0]);
     const activeSteps = pipeInstances.filter((x) => x.on).map((inst) => {
       const kv = Object.entries(inst.p).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ");
       return `    { type = ${JSON.stringify(inst.type)}, ${kv} },`;
     });
-    const lua = [
-      `-- K10D Film Lab Multi-Instance Recipe — C:\\RECIPES\\${fat83Name(pr.name, "LUA")}`,
+    const filename = fat83Name(pr.name, "LUA");
+    const text = [
+      `-- K10D Film Lab Multi-Instance Recipe — C:\\RECIPES\\${filename}`,
       `return {`,
       `  name = ${JSON.stringify(pr.name)},`,
       `  exposure = { ev = ${(parseInt($("slExp").value, 10) / 10).toFixed(1)}, wb_r = ${$("slWbR").value}, wb_b = ${$("slWbB").value} },`,
@@ -1760,7 +1766,639 @@
       `  },`,
       `}`,
     ].join("\n") + "\n";
-    downloadBlob(new Blob([lua], { type: "text/plain" }), fat83Name(pr.name, "LUA"));
+    return { text, filename };
+  }
+
+  function exportLuaRecipe() {
+    const { text, filename } = buildLuaExport();
+    downloadBlob(new Blob([text], { type: "text/plain" }), filename);
+  }
+
+  /* ---- Pentax K10D USB Camera Link (WebSerial on Desktop + WebUSB on Android Chromium) ---- */
+  const K10D_VID = 0x0a17, K10D_PID = 0x006e;
+  const K10D_USB_IF_COMM = 0, K10D_USB_IF_DATA = 1, K10D_EP_IN = 1, K10D_EP_OUT = 2;
+
+  class K10DLink {
+    constructor() {
+      this.mode = null;      // "WebSerial" | "WebUSB"
+      this.port = null;      // SerialPort
+      this.reader = null;
+      this.writer = null;
+      this.usbDev = null;    // USBDevice
+      this.connected = false;
+      this.bodyId = "";
+      this.chunks = [];
+      this.headOff = 0;
+      this.queued = 0;
+      this.waiters = [];
+      this.lockTail = Promise.resolve();
+      this.onDisconnect = null;
+      this._enc = new TextEncoder();
+      this._dec = new TextDecoder("utf-8", { fatal: false });
+      this._boundUsbDisc = (ev) => { if (ev.device && ev.device === this.usbDev) this._handleDrop(); };
+      this._boundSerDisc = (ev) => { if (ev.target && ev.target === this.port) this._handleDrop(); };
+    }
+
+    static detectSupport() {
+      if (!window.isSecureContext) {
+        return { ok: false, reason: "USB camera link requires HTTPS (or localhost)." };
+      }
+      if (navigator.serial) return { ok: true, mode: "WebSerial" };
+      if (navigator.usb) return { ok: true, mode: "WebUSB" };
+      return {
+        ok: false,
+        reason: "This browser has neither WebSerial (desktop Chromium / Firefox 151+) nor WebUSB (Android Chromium). Safari and iOS do not support USB camera connections.",
+      };
+    }
+
+    _pushChunk(u8) {
+      if (!u8 || !u8.byteLength) return;
+      this.chunks.push(u8);
+      this.queued += u8.byteLength;
+      while (this.waiters.length) this.waiters.shift().resolve();
+    }
+
+    _failWaiters(err) {
+      while (this.waiters.length) this.waiters.shift().reject(err);
+    }
+
+    _handleDrop() {
+      if (!this.connected) return;
+      this.connected = false;
+      this._failWaiters(new Error("Camera disconnected"));
+      this._cleanupHandles();
+      if (this.onDisconnect) this.onDisconnect();
+    }
+
+    async _cleanupHandles() {
+      const r = this.reader, w = this.writer, p = this.port, u = this.usbDev;
+      this.reader = this.writer = this.port = this.usbDev = null;
+      this.mode = null; this.bodyId = "";
+      this.chunks = []; this.headOff = 0; this.queued = 0;
+      try { if (navigator.usb) navigator.usb.removeEventListener("disconnect", this._boundUsbDisc); } catch (_) {}
+      try { if (navigator.serial) navigator.serial.removeEventListener("disconnect", this._boundSerDisc); } catch (_) {}
+      try { if (r) { await r.cancel(); r.releaseLock(); } } catch (_) {}
+      try { if (w) { w.releaseLock(); } } catch (_) {}
+      try { if (p) { await p.close(); } } catch (_) {}
+      try { if (u && u.opened) { try { await u.releaseInterface(K10D_USB_IF_DATA); } catch (_) {} await u.close(); } } catch (_) {}
+    }
+
+    async connect() {
+      const sup = K10DLink.detectSupport();
+      if (!sup.ok) throw new Error(sup.reason);
+      await this.disconnect();
+      this.chunks = []; this.headOff = 0; this.queued = 0;
+
+      if (navigator.serial) {
+        const port = await navigator.serial.requestPort({
+          filters: [{ usbVendorId: K10D_VID, usbProductId: K10D_PID }],
+        });
+        await port.open({ baudRate: 115200, bufferSize: 65536 });
+        this.mode = "WebSerial";
+        this.port = port;
+        this.writer = port.writable.getWriter();
+        this.reader = port.readable.getReader();
+        this.connected = true;
+        navigator.serial.addEventListener("disconnect", this._boundSerDisc);
+        this._pumpSerial();
+      } else {
+        const dev = await navigator.usb.requestDevice({
+          filters: [{ vendorId: K10D_VID, productId: K10D_PID }],
+        });
+        await dev.open();
+        if (dev.configuration === null) await dev.selectConfiguration(1);
+        /* Claim CDC-Data interface 1 (EP1 IN 0x81, EP2 OUT 0x02); best-effort CDC-Comm IF0 setup */
+        try {
+          await dev.claimInterface(K10D_USB_IF_COMM);
+          const lineCoding = new Uint8Array([0x00, 0xc2, 0x01, 0x00, 0x00, 0x00, 0x08]); /* 115200 8N1 */
+          await dev.controlTransferOut({ requestType: "class", recipient: "interface", request: 0x20, value: 0, index: 0 }, lineCoding);
+          await dev.controlTransferOut({ requestType: "class", recipient: "interface", request: 0x22, value: 3, index: 0 });
+        } catch (_) { /* Android or firmware works on IF1 even without IF0 control transfers */ }
+        await dev.claimInterface(K10D_USB_IF_DATA);
+        this.mode = "WebUSB";
+        this.usbDev = dev;
+        this.connected = true;
+        navigator.usb.addEventListener("disconnect", this._boundUsbDisc);
+        this._pumpUsb();
+      }
+      return this.mode;
+    }
+
+    async disconnect() {
+      this.connected = false;
+      this._failWaiters(new Error("Disconnected"));
+      await this._cleanupHandles();
+    }
+
+    async _pumpSerial() {
+      const reader = this.reader;
+      try {
+        while (this.connected && reader === this.reader) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) this._pushChunk(value);
+        }
+      } catch (_) { /* drop */ }
+      if (reader === this.reader) this._handleDrop();
+    }
+
+    async _pumpUsb() {
+      const dev = this.usbDev;
+      try {
+        while (this.connected && dev === this.usbDev) {
+          const res = await dev.transferIn(K10D_EP_IN, 16384);
+          if (res.status === "stall") { await dev.clearHalt("in", K10D_EP_IN); continue; }
+          if (res.status !== "ok") break;
+          if (res.data && res.data.byteLength) {
+            this._pushChunk(new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength).slice());
+          }
+        }
+      } catch (_) { /* drop */ }
+      if (dev === this.usbDev) this._handleDrop();
+    }
+
+    _waitData(timeoutMs) {
+      if (!this.connected) return Promise.reject(new Error("Not connected"));
+      return new Promise((resolve, reject) => {
+        const w = { resolve: null, reject: null };
+        const timer = setTimeout(() => {
+          const idx = this.waiters.indexOf(w);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(new Error("Camera timeout"));
+        }, timeoutMs);
+        w.resolve = () => { clearTimeout(timer); resolve(); };
+        w.reject = (e) => { clearTimeout(timer); reject(e); };
+        this.waiters.push(w);
+      });
+    }
+
+    drain() {
+      this.chunks = []; this.headOff = 0; this.queued = 0;
+    }
+
+    async writeRaw(bytes) {
+      if (!this.connected) throw new Error("Not connected");
+      const u8 = (bytes instanceof Uint8Array) ? bytes : new Uint8Array(bytes);
+      if (this.mode === "WebSerial") {
+        const CHUNK = 16384;
+        for (let off = 0; off < u8.byteLength; off += CHUNK) {
+          await this.writer.write(u8.subarray(off, Math.min(u8.byteLength, off + CHUNK)));
+        }
+      } else {
+        const CHUNK = 16384;
+        for (let off = 0; off < u8.byteLength; off += CHUNK) {
+          const res = await this.usbDev.transferOut(K10D_EP_OUT, u8.subarray(off, Math.min(u8.byteLength, off + CHUNK)));
+          if (res.status !== "ok") throw new Error(`USB write failed (${res.status})`);
+        }
+      }
+    }
+
+    async writeLine(line) {
+      await this.writeRaw(this._enc.encode(line + "\n"));
+    }
+
+    async readLine(timeoutMs = 10000) {
+      const lineBytes = [];
+      for (;;) {
+        while (this.chunks.length) {
+          const c = this.chunks[0];
+          const nl = c.indexOf(10, this.headOff);
+          if (nl >= 0) {
+            const slice = c.subarray(this.headOff, nl + 1);
+            lineBytes.push(slice);
+            this.queued -= slice.byteLength;
+            this.headOff = nl + 1;
+            if (this.headOff >= c.byteLength) { this.chunks.shift(); this.headOff = 0; }
+            const total = lineBytes.reduce((a, b) => a + b.byteLength, 0);
+            const merged = new Uint8Array(total);
+            let p = 0;
+            for (const s of lineBytes) { merged.set(s, p); p += s.byteLength; }
+            return this._dec.decode(merged).replace(/\r?\n$/, "");
+          }
+          const rest = this.headOff ? c.subarray(this.headOff) : c;
+          lineBytes.push(rest);
+          this.queued -= rest.byteLength;
+          this.chunks.shift();
+          this.headOff = 0;
+        }
+        await this._waitData(timeoutMs);
+      }
+    }
+
+    async readExact(nbytes, onProgress, timeoutMs = 15000) {
+      const out = new Uint8Array(nbytes);
+      let got = 0;
+      const t0 = performance.now();
+      let lastReport = 0;
+      while (got < nbytes) {
+        if (!this.chunks.length) await this._waitData(timeoutMs);
+        while (this.chunks.length && got < nbytes) {
+          const c = this.chunks[0];
+          const avail = c.byteLength - this.headOff;
+          const take = Math.min(avail, nbytes - got);
+          out.set(c.subarray(this.headOff, this.headOff + take), got);
+          got += take;
+          this.queued -= take;
+          this.headOff += take;
+          if (this.headOff >= c.byteLength) { this.chunks.shift(); this.headOff = 0; }
+        }
+        if (onProgress && (got === nbytes || got - lastReport >= 65536)) {
+          lastReport = got;
+          const dt = Math.max(0.001, (performance.now() - t0) / 1000);
+          onProgress(got, nbytes, (got / 1024) / dt);
+        }
+      }
+      return out;
+    }
+
+    withLock(fn) {
+      const p = this.lockTail.then(fn, fn);
+      this.lockTail = p.then(() => {}, () => {});
+      return p;
+    }
+
+    cmdSingle(line, timeoutMs = 10000) {
+      return this.withLock(async () => {
+        this.drain();
+        await this.writeLine(line);
+        return await this.readLine(timeoutMs);
+      });
+    }
+
+    cmdLs(dir) {
+      return this.withLock(async () => {
+        this.drain();
+        await this.writeLine(`!ls ${dir}`);
+        const hdr = await this.readLine(10000);
+        if (!hdr.startsWith("OK ")) throw new Error(hdr || "ERR: !ls failed");
+        const entries = [];
+        for (;;) {
+          const ln = await this.readLine(10000);
+          if (ln === "END") break;
+          const mDir = /^<DIR>\s+(.+)$/.exec(ln);
+          if (mDir) { entries.push({ name: mDir[1].trim(), size: 0, isDir: true }); continue; }
+          const mFile = /^\s*(\d+)\s+(.+)$/.exec(ln);
+          if (mFile) entries.push({ name: mFile[2].trim(), size: parseInt(mFile[1], 10) || 0, isDir: false });
+        }
+        return entries;
+      });
+    }
+
+    cmdPull(sdPath, onProgress) {
+      return this.withLock(async () => {
+        this.drain();
+        await this.writeLine(`!pull ${sdPath}`);
+        const hdr = await this.readLine(15000);
+        if (!hdr.startsWith("OK ")) throw new Error(hdr || "ERR: !pull failed");
+        const nbytes = parseInt(hdr.split(/\s+/)[1], 10);
+        if (!Number.isFinite(nbytes) || nbytes <= 0) throw new Error(`Invalid !pull size: ${hdr}`);
+        const data = await this.readExact(nbytes, onProgress, 15000);
+        await this.readLine(5000); // trailing \r\n
+        const end = (await this.readLine(5000)).trim();
+        if (end !== "END") throw new Error(`Expected END after !pull, got: ${end}`);
+        return data;
+      });
+    }
+
+    cmdPut(sdPath, bytes, onProgress, reloadAfter = true) {
+      return this.withLock(async () => {
+        this.drain();
+        const u8 = (bytes instanceof Uint8Array) ? bytes : new Uint8Array(bytes);
+        await this.writeLine(`!put ${sdPath} ${u8.byteLength}`);
+        const ready = await this.readLine(10000);
+        if (!ready.startsWith("READY ")) throw new Error(ready || "ERR: !put rejected");
+        const CHUNK = 16384;
+        const t0 = performance.now();
+        for (let off = 0; off < u8.byteLength; off += CHUNK) {
+          const end = Math.min(u8.byteLength, off + CHUNK);
+          await this.writeRaw(u8.subarray(off, end));
+          if (onProgress) {
+            const dt = Math.max(0.001, (performance.now() - t0) / 1000);
+            onProgress(end, u8.byteLength, (end / 1024) / dt);
+          }
+        }
+        const done = await this.readLine(15000);
+        if (!done.startsWith("OK:")) throw new Error(done || "ERR: !put write failed");
+        let reloadResp = "";
+        if (reloadAfter) {
+          await this.writeLine("!reload");
+          reloadResp = await this.readLine(10000);
+        }
+        return { done, reloadResp };
+      });
+    }
+
+    cmdConsole(line) {
+      return this.withLock(async () => {
+        this.drain();
+        const trimmed = line.trim();
+        await this.writeLine(trimmed);
+        if (trimmed === "!diag") {
+          const out = [];
+          for (;;) {
+            const ln = await this.readLine(10000);
+            out.push(ln);
+            if (ln === "=== END DIAG ===") break;
+          }
+          return out.join("\n");
+        }
+        if (trimmed === "!ls" || trimmed.startsWith("!ls ")) {
+          const hdr = await this.readLine(10000);
+          if (!hdr.startsWith("OK ")) return hdr;
+          const out = [hdr];
+          for (;;) {
+            const ln = await this.readLine(10000);
+            out.push(ln);
+            if (ln === "END") break;
+          }
+          return out.join("\n");
+        }
+        if (trimmed === "!help") {
+          const out = [await this.readLine(10000)];
+          for (;;) {
+            try { out.push(await this.readLine(200)); } catch (_) { break; }
+          }
+          return out.join("\n");
+        }
+        return await this.readLine(15000);
+      });
+    }
+  }
+
+  const k10dLink = new K10DLink();
+  window.__K10_FILMLAB__.link = k10dLink;
+
+  function wireK10dLinkUI() {
+    const modal = $("k10dModal");
+    const notice = $("k10dNotice");
+    const badge = $("k10dBadge");
+    const dot = $("k10dDot"), dlgDot = $("k10dDlgDot"), btnLbl = $("k10dBtnLbl");
+    const btnConn = $("btnK10dConnect"), btnDisc = $("btnK10dDisconnect");
+    const dirIn = $("k10dDirInput"), fileList = $("k10dFileList"), btnRawOnly = $("btnK10dRawOnly");
+    const progWrap = $("k10dProgWrap"), progLbl = $("k10dProgLbl"), progStats = $("k10dProgStats"), progFill = $("k10dProgFill");
+    const conLog = $("k10dConsoleLog"), conIn = $("k10dConsoleIn");
+    const sendStatus = $("k10dSendStatus");
+
+    let rawOnly = true;
+    let lastDirEntries = [];
+    const cmdHist = [];
+    let histPos = 0;
+
+    function showNotice(msg, isErr = false) {
+      if (!msg) { notice.classList.remove("show", "err"); notice.textContent = ""; return; }
+      notice.textContent = msg;
+      notice.classList.toggle("err", !!isErr);
+      notice.classList.add("show");
+    }
+
+    function setSendStatus(msg, cls = "") {
+      sendStatus.textContent = msg || "";
+      sendStatus.className = "k10d-send-status" + (cls ? " " + cls : "");
+    }
+
+    function syncConnUI(busy = false) {
+      const on = k10dLink.connected;
+      dot.className = "k10d-dot" + (busy ? " busy" : (on ? " on" : ""));
+      dlgDot.className = dot.className;
+      btnConn.style.display = on ? "none" : "";
+      btnDisc.style.display = on ? "" : "none";
+      if (on) {
+        const tag = k10dLink.bodyId ? `${k10dLink.mode} · ${k10dLink.bodyId}` : k10dLink.mode;
+        badge.textContent = tag;
+        btnLbl.textContent = k10dLink.bodyId ? `K10D ${k10dLink.bodyId}` : `K10D (${k10dLink.mode})`;
+      } else {
+        badge.textContent = "disconnected";
+        btnLbl.textContent = "connect K10D";
+      }
+    }
+
+    function appendConsole(text) {
+      conLog.textContent += (conLog.textContent ? "\n" : "") + text;
+      conLog.scrollTop = conLog.scrollHeight;
+    }
+
+    function formatBytes(n) {
+      if (n >= 1048576) return `${(n / 1048576).toFixed(2)} MB`;
+      if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${n} B`;
+    }
+
+    function renderFileList() {
+      fileList.innerHTML = "";
+      if (!k10dLink.connected) {
+        const d = document.createElement("div");
+        d.className = "k10d-file-empty";
+        d.textContent = "Connect a Pentax K10D running PentH4X custom firmware (USB 0x0A17:0x006E) to browse and pull RAW shots straight into Film Lab.";
+        fileList.appendChild(d);
+        return;
+      }
+      const curDir = (dirIn.value || "C:\\").replace(/[\\/]+$/, "") || "C:";
+      const items = lastDirEntries.filter((e) => {
+        if (e.isDir) return true;
+        if (!rawOnly) return true;
+        const ln = e.name.toLowerCase();
+        return ln.endsWith(".dng") || ln.endsWith(".pef") || ln.endsWith(".raw");
+      });
+      // Sort dirs first, then files newest/highest-numbered first
+      items.sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+        return b.name.localeCompare(a.name);
+      });
+      if (curDir.length > 2) {
+        const up = document.createElement("div");
+        up.className = "k10d-file-row dir";
+        up.innerHTML = `<span>..</span><span class="sz">parent folder</span>`;
+        up.onclick = () => {
+          const idx = curDir.lastIndexOf("\\");
+          dirIn.value = idx > 2 ? curDir.slice(0, idx) : "C:\\";
+          refreshDir();
+        };
+        fileList.appendChild(up);
+      }
+      if (!items.length) {
+        const d = document.createElement("div");
+        d.className = "k10d-file-empty";
+        d.textContent = rawOnly ? `No .DNG / .PEF files in ${curDir} (toggle "RAW only" to see all files).` : `Folder ${curDir} is empty.`;
+        fileList.appendChild(d);
+        return;
+      }
+      for (const it of items) {
+        const row = document.createElement("div");
+        row.className = "k10d-file-row" + (it.isDir ? " dir" : "");
+        const fullPath = `${curDir}\\${it.name}`;
+        row.innerHTML = `<span>${it.isDir ? "📁 " : ""}${it.name}</span><span class="sz">${it.isDir ? "DIR" : formatBytes(it.size)}</span>`;
+        row.onclick = () => {
+          if (it.isDir) {
+            dirIn.value = fullPath;
+            refreshDir();
+          } else {
+            pullAndOpen(fullPath, it.name);
+          }
+        };
+        fileList.appendChild(row);
+      }
+    }
+
+    async function refreshDir() {
+      if (!k10dLink.connected) return;
+      const dir = (dirIn.value || "C:\\DCIM\\100PENTX").trim();
+      showNotice("");
+      syncConnUI(true);
+      try {
+        lastDirEntries = await k10dLink.cmdLs(dir);
+        renderFileList();
+      } catch (e) {
+        showNotice(`!ls ${dir} failed: ${e.message}`, true);
+      } finally {
+        syncConnUI(false);
+      }
+    }
+
+    async function pullAndOpen(sdPath, fileName) {
+      const ln = fileName.toLowerCase();
+      if (!ln.endsWith(".dng") && !ln.endsWith(".pef") && !ln.endsWith(".raw") && !ln.endsWith(".k10")) {
+        showNotice(`Film Lab opens .DNG, .PEF, .RAW, or .K10 files (selected ${fileName}).`, false);
+        return;
+      }
+      showNotice("");
+      progWrap.classList.add("show");
+      progLbl.textContent = `Pulling ${fileName}...`;
+      progStats.textContent = "0%";
+      progFill.style.width = "0%";
+      syncConnUI(true);
+      try {
+        const bytes = await k10dLink.cmdPull(sdPath, (got, total, kbps) => {
+          const pct = Math.min(100, (got * 100) / total);
+          progFill.style.width = `${pct.toFixed(1)}%`;
+          progStats.textContent = `${formatBytes(got)} / ${formatBytes(total)} · ${(kbps / 1024).toFixed(2)} MB/s`;
+        });
+        progLbl.textContent = `Loaded ${fileName}`;
+        const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        if (ln.endsWith(".k10")) runExternalK10(buf, fileName);
+        else loadDngOrRaw(buf, fileName);
+        modal.classList.remove("open");
+      } catch (e) {
+        showNotice(`!pull ${sdPath} failed: ${e.message}`, true);
+      } finally {
+        syncConnUI(false);
+        setTimeout(() => progWrap.classList.remove("show"), 1200);
+      }
+    }
+
+    async function doConnect() {
+      showNotice("");
+      const sup = K10DLink.detectSupport();
+      if (!sup.ok) { showNotice(sup.reason, true); return false; }
+      try {
+        const mode = await k10dLink.connect();
+        syncConnUI(true);
+        let infoLine = "";
+        try {
+          infoLine = await k10dLink.cmdSingle("!info", 5000);
+          const m = /body=([0-9A-Fa-f]+)/.exec(infoLine);
+          if (m) k10dLink.bodyId = m[1];
+        } catch (_) {}
+        appendConsole(`[connected via ${mode}] ${infoLine || "K10D PentH4X"}`);
+        syncConnUI(false);
+        await refreshDir();
+        return true;
+      } catch (e) {
+        if (e && e.name === "NotFoundError") {
+          showNotice("No K10D selected. Make sure the camera is powered on in PentH4X CDC-ACM mode (0x0A17:0x006E).", false);
+        } else {
+          showNotice(`Connection failed: ${e.message || e}`, true);
+        }
+        syncConnUI(false);
+        return false;
+      }
+    }
+
+    async function sendRecipeToCamera(kind) {
+      if (!k10dLink.connected) {
+        const ok = await doConnect();
+        if (!ok) { modal.classList.add("open"); return; }
+      }
+      const isK10 = (kind === "k10");
+      const exp = isK10 ? buildK10Export() : buildLuaExport();
+      const bytes = isK10 ? exp.bytes : new TextEncoder().encode(exp.text);
+      const sdPath = `C:\\RECIPES\\${exp.filename}`;
+      setSendStatus(`sending ${exp.filename}...`);
+      syncConnUI(true);
+      try {
+        const { done, reloadResp } = await k10dLink.cmdPut(sdPath, bytes, (sent, tot) => {
+          setSendStatus(`sending ${exp.filename} (${Math.round((sent * 100) / tot)}%)`);
+        }, true);
+        setSendStatus(`sent ${sdPath} + !reload`, "ok");
+        appendConsole(`> !put ${sdPath} ${bytes.byteLength}\n${done}\n> !reload\n${reloadResp}`);
+      } catch (e) {
+        setSendStatus(`send failed: ${e.message}`, "err");
+        showNotice(`Failed to send ${sdPath}: ${e.message}`, true);
+      } finally {
+        syncConnUI(false);
+      }
+    }
+
+    async function runConsoleCommand(raw) {
+      const cmd = (raw || "").trim();
+      if (!cmd) return;
+      if (!k10dLink.connected) { showNotice("Connect the K10D first.", true); return; }
+      cmdHist.push(cmd); histPos = cmdHist.length;
+      appendConsole(`k10d> ${cmd}`);
+      syncConnUI(true);
+      try {
+        const out = await k10dLink.cmdConsole(cmd);
+        appendConsole(out);
+      } catch (e) {
+        appendConsole(`ERR: ${e.message}`);
+      } finally {
+        syncConnUI(false);
+      }
+    }
+
+    k10dLink.onDisconnect = () => {
+      syncConnUI(false);
+      renderFileList();
+      appendConsole("[camera disconnected]");
+    };
+
+    $("btnK10dLink").onclick = () => {
+      modal.classList.add("open");
+      const sup = K10DLink.detectSupport();
+      if (!sup.ok) showNotice(sup.reason, true);
+      else if (k10dLink.connected && !lastDirEntries.length) refreshDir();
+    };
+    $("btnK10dClose").onclick = () => modal.classList.remove("open");
+    modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
+    btnConn.onclick = doConnect;
+    btnDisc.onclick = async () => { await k10dLink.disconnect(); syncConnUI(false); renderFileList(); };
+    $("btnK10dRefresh").onclick = refreshDir;
+    dirIn.addEventListener("keydown", (e) => { if (e.key === "Enter") refreshDir(); });
+    btnRawOnly.onclick = () => { rawOnly = !rawOnly; btnRawOnly.classList.toggle("active", rawOnly); renderFileList(); };
+
+    $("k10dTabs").addEventListener("click", (e) => {
+      const tab = e.target.dataset && e.target.dataset.ktab;
+      if (!tab) return;
+      for (const el of $("k10dTabs").children) el.classList.toggle("active", el.dataset.ktab === tab);
+      $("k10dPaneImport").classList.toggle("active", tab === "import");
+      $("k10dPaneConsole").classList.toggle("active", tab === "console");
+      if (tab === "console") conIn.focus();
+    });
+
+    $("btnK10dSendCmd").onclick = () => { const v = conIn.value; conIn.value = ""; runConsoleCommand(v); };
+    conIn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { const v = conIn.value; conIn.value = ""; runConsoleCommand(v); }
+      else if (e.key === "ArrowUp" && histPos > 0) { e.preventDefault(); conIn.value = cmdHist[--histPos]; }
+      else if (e.key === "ArrowDown") { e.preventDefault(); histPos = Math.min(cmdHist.length, histPos + 1); conIn.value = cmdHist[histPos] || ""; }
+    });
+    $("k10dChips").addEventListener("click", (e) => {
+      if (e.target.id === "btnK10dClearLog") { conLog.textContent = ""; return; }
+      const c = e.target.dataset && e.target.dataset.cmd;
+      if (c) runConsoleCommand(c);
+    });
+
+    $("btnSendK10").onclick = () => sendRecipeToCamera("k10");
+    $("btnSendLua").onclick = () => sendRecipeToCamera("lua");
+    syncConnUI(false);
   }
 
   /* ---- Interactive Histograms & Fixed Module Wiring ---- */
@@ -2009,6 +2647,7 @@
     };
     $("btnExportK10").onclick = exportK10Binary;
     $("btnExportLua").onclick = exportLuaRecipe;
+    wireK10dLinkUI();
     $("btnSavePng").onclick = () => {
       const prev = splitWipe; splitWipe = false; compositeViewport();
       $("viewCanvas").toBlob((b) => downloadBlob(b, fat83Name((activePreset || db.presets[0]).name, "png")));

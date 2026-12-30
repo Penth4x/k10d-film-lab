@@ -244,6 +244,96 @@
   }
   .drop-overlay.show { display: flex; }
 
+  /* K10D USB Camera Link (WebSerial + WebUSB) */
+  .k10d-dot { width: 7px; height: 7px; border-radius: 50%; background: #5a5a5a; display: inline-block; flex-shrink: 0; }
+  .k10d-dot.on { background: #34d399; box-shadow: 0 0 6px rgba(52,211,153,0.65); }
+  .k10d-dot.busy { background: var(--accent); box-shadow: 0 0 6px rgba(212,148,58,0.7); }
+  .k10d-send-status { font-family: var(--mono); font-size: 10px; color: var(--text-dim); min-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .k10d-send-status.ok { color: #34d399; }
+  .k10d-send-status.err { color: #f87171; }
+
+  .k10d-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 60;
+    display: none; align-items: center; justify-content: center; padding: 12px;
+  }
+  .k10d-backdrop.open { display: flex; }
+  .k10d-dialog {
+    width: min(680px, 95vw); max-height: 86vh; background: var(--bg-dock);
+    border: 1px solid #444; border-radius: 3px; display: flex; flex-direction: column;
+    box-shadow: 0 18px 48px rgba(0,0,0,0.75); overflow: hidden;
+  }
+  .k10d-dlg-hdr {
+    height: 36px; padding: 0 10px; background: #1c1c1c; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+  }
+  .k10d-dlg-title { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 12px; min-width: 0; }
+  .k10d-badge { font-family: var(--mono); font-size: 10px; color: var(--text-dim); background: #292929; border: 1px solid #3a3a3a; padding: 1px 6px; border-radius: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .k10d-dlg-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .k10d-notice {
+    padding: 8px 10px; font-size: 11px; line-height: 1.4; border-bottom: 1px solid var(--border);
+    background: #2b2018; color: #f3c88a; display: none;
+  }
+  .k10d-notice.show { display: block; }
+  .k10d-notice.err { background: #2d1a1a; color: #fca5a5; }
+  .k10d-tabs {
+    display: grid; grid-template-columns: 1fr 1fr; background: #1b1b1b;
+    border-bottom: 1px solid var(--border); padding: 4px 8px; gap: 4px; flex-shrink: 0;
+  }
+  .k10d-tab {
+    text-align: center; padding: 5px 0; font-size: 11px; color: var(--text-dim);
+    cursor: pointer; border-radius: 2px; border-bottom: 2px solid transparent;
+  }
+  .k10d-tab:hover { color: var(--text); background: #272727; }
+  .k10d-tab.active { color: #f2f2f2; background: #2e2e2e; border-bottom-color: var(--accent); font-weight: 600; }
+  .k10d-pane { display: none; flex-direction: column; flex: 1; min-height: 0; padding: 9px 10px; gap: 8px; }
+  .k10d-pane.active { display: flex; }
+  .k10d-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .k10d-bar input[type=text] {
+    flex: 1; min-width: 140px; background: var(--bg-ctrl); color: var(--text);
+    border: 1px solid #353535; border-radius: 2px; padding: 4px 7px; font-family: var(--mono); font-size: 11px; outline: none;
+  }
+  .k10d-bar input[type=text]:focus { border-color: var(--bar-fill-hi); }
+  .k10d-prog-wrap { display: none; flex-direction: column; gap: 3px; background: #191919; border: 1px solid #333; padding: 6px 8px; border-radius: 2px; }
+  .k10d-prog-wrap.show { display: flex; }
+  .k10d-prog-txt { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10.5px; color: #dcdcdc; }
+  .k10d-prog-track { height: 6px; background: #2c2c2c; border-radius: 2px; overflow: hidden; }
+  .k10d-prog-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.08s linear; }
+  .k10d-files {
+    flex: 1; min-height: 220px; max-height: 46vh; overflow-y: auto; background: #171717;
+    border: 1px solid #303030; border-radius: 2px; padding: 4px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .k10d-file-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; border-radius: 2px; cursor: pointer; font-family: var(--mono); font-size: 11px;
+    background: #1f1f1f; border: 1px solid transparent;
+  }
+  .k10d-file-row:hover { background: #2b2b2b; border-color: #444; }
+  .k10d-file-row.dir { color: #93c5fd; }
+  .k10d-file-row .sz { color: var(--text-dim); font-size: 10px; white-space: nowrap; }
+  .k10d-file-empty { padding: 26px 12px; text-align: center; color: var(--text-dim); font-size: 11px; line-height: 1.5; }
+  .k10d-console-log {
+    flex: 1; min-height: 220px; max-height: 46vh; overflow-y: auto; background: #121212;
+    border: 1px solid #303030; border-radius: 2px; padding: 8px; font-family: var(--mono);
+    font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: #d4d4d4;
+    user-select: text;
+  }
+  .k10d-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+  .k10d-chip {
+    background: #272727; border: 1px solid #3b3b3b; color: var(--text-dim); font-family: var(--mono);
+    font-size: 10px; padding: 2px 7px; border-radius: 2px; cursor: pointer;
+  }
+  .k10d-chip:hover { color: #f0c47a; border-color: var(--accent); background: #332d24; }
+
+  @media (max-width: 760px) {
+    html, body { height: auto; overflow: auto; }
+    header { height: auto; flex-wrap: wrap; padding: 6px 8px; gap: 6px; }
+    .hdr-actions { flex-wrap: wrap; }
+    .workspace { display: flex; flex-direction: column; }
+    aside.left, aside.right { border: none; border-bottom: 1px solid var(--border); max-height: none; }
+    .preset-list { max-height: 200px; }
+    #viewCanvas { max-height: 55vh; }
+  }
+
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: #1b1b1b; }
   ::-webkit-scrollbar-thumb { background: #3c3c3c; border-radius: 3px; }
@@ -258,6 +348,7 @@
     <div class="hdr-meta" id="hdrMeta">Loading Milbeaut PRIME WASM...</div>
   </div>
   <div class="hdr-actions">
+    <button class="dt-btn" id="btnK10dLink" title="Connect real Pentax K10D over USB (WebSerial / WebUSB)"><span class="k10d-dot" id="k10dDot"></span><span id="k10dBtnLbl">connect K10D</span></button>
     <label class="dt-file">open .DNG / .PEF / .raw<input type="file" id="dngInput" accept=".dng,.DNG,.pef,.PEF,.raw,.RAW" /></label>
     <button class="dt-btn" id="btnResetAll" title="Reset all modules to stock baseline">reset all</button>
     <button class="dt-btn" id="btnSavePng">save PNG</button>
@@ -305,7 +396,10 @@
         <div class="export-btns">
           <button class="dt-btn primary" id="btnExportK10">export .K10</button>
           <button class="dt-btn" id="btnExportLua">export .LUA</button>
+          <button class="dt-btn" id="btnSendK10" title="Upload .K10 straight to connected K10D SD card + !reload">send .K10 → K10D</button>
+          <button class="dt-btn" id="btnSendLua" title="Upload .LUA straight to connected K10D SD card + !reload">send .LUA → K10D</button>
         </div>
+        <div class="k10d-send-status" id="k10dSendStatus"></div>
         <div class="foot-credit">
           51 MIT <b>t3mujinpack</b> stocks · QEMU hardware + K10D firmware WASM
         </div>
@@ -480,6 +574,62 @@
 
     </div>
   </aside>
+</div>
+
+<!-- K10D USB Camera Link Modal (WebSerial + WebUSB) -->
+<div class="k10d-backdrop" id="k10dModal" role="dialog" aria-modal="true" aria-label="Pentax K10D USB Camera Link">
+  <div class="k10d-dialog">
+    <div class="k10d-dlg-hdr">
+      <div class="k10d-dlg-title">
+        <span class="k10d-dot" id="k10dDlgDot"></span>
+        <span>K10D USB Link</span>
+        <span class="k10d-badge" id="k10dBadge">disconnected</span>
+      </div>
+      <div class="k10d-dlg-actions">
+        <button class="dt-btn primary" id="btnK10dConnect">connect</button>
+        <button class="dt-btn" id="btnK10dDisconnect" style="display:none">disconnect</button>
+        <button class="icon-btn" id="btnK10dClose" title="Close">✕</button>
+      </div>
+    </div>
+    <div class="k10d-notice" id="k10dNotice"></div>
+    <div class="k10d-tabs" id="k10dTabs">
+      <div class="k10d-tab active" data-ktab="import">import from camera</div>
+      <div class="k10d-tab" data-ktab="console">lua console</div>
+    </div>
+    <div class="k10d-pane active" id="k10dPaneImport">
+      <div class="k10d-bar">
+        <input type="text" id="k10dDirInput" value="C:\DCIM\100PENTX" spellcheck="false" />
+        <button class="dt-btn active" id="btnK10dRawOnly" title="Show only .DNG / .PEF RAW files">RAW only</button>
+        <button class="dt-btn" id="btnK10dRefresh">refresh</button>
+      </div>
+      <div class="k10d-prog-wrap" id="k10dProgWrap">
+        <div class="k10d-prog-txt">
+          <span id="k10dProgLbl">Pulling...</span>
+          <span id="k10dProgStats">0%</span>
+        </div>
+        <div class="k10d-prog-track"><div class="k10d-prog-fill" id="k10dProgFill"></div></div>
+      </div>
+      <div class="k10d-files" id="k10dFileList">
+        <div class="k10d-file-empty">Connect a Pentax K10D running PentH4X custom firmware (USB 0x0A17:0x006E) to browse and pull RAW shots straight into Film Lab.</div>
+      </div>
+    </div>
+    <div class="k10d-pane" id="k10dPaneConsole">
+      <div class="k10d-chips" id="k10dChips">
+        <button class="k10d-chip" data-cmd="!info">!info</button>
+        <button class="k10d-chip" data-cmd="!diag">!diag</button>
+        <button class="k10d-chip" data-cmd="!mem">!mem</button>
+        <button class="k10d-chip" data-cmd="!ls C:\RECIPES">!ls C:\RECIPES</button>
+        <button class="k10d-chip" data-cmd="=cam.model()">=cam.model()</button>
+        <button class="k10d-chip" data-cmd="!reload">!reload</button>
+        <button class="k10d-chip" id="btnK10dClearLog">clear</button>
+      </div>
+      <div class="k10d-console-log" id="k10dConsoleLog"></div>
+      <div class="k10d-bar">
+        <input type="text" id="k10dConsoleIn" placeholder="Lua expression (=cam.model()) or command (!info, !diag, !ls C:\)..." spellcheck="false" />
+        <button class="dt-btn primary" id="btnK10dSendCmd">send</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script src="filmlab.js"></script>
