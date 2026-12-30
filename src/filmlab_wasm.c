@@ -69,6 +69,13 @@ static inline void wr_be16(uint8_t *b, uint32_t off, uint16_t v) {
     b[off + 1u] = (uint8_t)(v & 0xffu);
 }
 
+static inline void wr_be32(uint8_t *b, uint32_t off, uint32_t v) {
+    b[off]      = (uint8_t)(v >> 24);
+    b[off + 1u] = (uint8_t)(v >> 16);
+    b[off + 2u] = (uint8_t)(v >> 8);
+    b[off + 3u] = (uint8_t)(v & 0xffu);
+}
+
 static inline int clamp_i(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
@@ -375,7 +382,22 @@ WASM_EXPORT int prime_isp_exec_k10(uint32_t k10_len) {
 
     const uint8_t *b2y_in = k10_buf + b2y_off;
     mem_copy(bank_4010 + 0x0402u, b2y_in + 0u,  18u);   /* 12-bit CCM */
+    mem_copy(bank_4010 + 0x0500u, b2y_in + 18u, 18u);   /* 9-bit M2 (MCAS hue classifier) */
     mem_copy(bank_4010 + 0x0b02u, b2y_in + 18u, 18u);   /* 9-bit M2 RGB->YCbCr */
+    if (hdr_flags & K10_HDR_MCAS_EN) {
+        /* 12 uniform 30-deg hue sectors (silicon Body #2 verified 0x40100520..054C layout) */
+        static const uint16_t k_thr[4] = { 0x0512u, 0x02edu, 0x0000u, 0x0000u };
+        static const uint32_t k_ids[4] = { 0x01222000u, 0x34555000u, 0x67888000u, 0x9abbb000u };
+        for (uint32_t q = 0u; q < 4u; q++) {
+            for (uint32_t b = 0u; b < 4u; b++) {
+                wr_be16(bank_4010, 0x0520u + (q * 4u + b) * 2u, k_thr[b]);
+            }
+            wr_be32(bank_4010, 0x0540u + q * 4u, k_ids[q]);
+        }
+        for (uint32_t s = 0u; s < 12u; s++) {
+            mem_copy(bank_4010 + 0x0560u + s * 0x20u, b2y_in + 36u + s * 18u, 18u);
+        }
+    }
     mem_copy(bank_4010 + 0xb000u, b2y_in + 252u, 4096u);/* 0x4010B000 HN-LUT */
     mem_copy(bank_4010 + 0xc000u, b2y_in + 252u + 4096u, 4096u); /* 0x4010C000 shared tone LUT */
     wr_4010[0xc000u] = 1u;
@@ -418,6 +440,39 @@ WASM_EXPORT int prime_isp_exec_k10(uint32_t k10_len) {
         if (plen > 0u && (poff > k10_len || plen > k10_len - poff)) return -7;
 
         switch (opcode) {
+        case K10_OP_YNR: {
+            /* Hardware B2Y YNR (0x40100700) via QEMU's exact prime_b2y_ynr() kernel */
+            wr_be16(bank_4010, 0x0700u, p0);
+            wr_4010[0x0702u] = 0u;
+            wr_4010[0x0704u] = 0u;
+            PrimeB2y ynr_p;
+            prime_b2y_from_regs(&ynr_p, bank_4010, wr_4010, 0x0007u);
+            prime_b2y_ynr(&ynr_p, plane_y, w, h, w, rgba_buf);
+            break;
+        }
+        case K10_OP_EE: {
+            /* Hardware B2Y 5x5 Edge Enhancement (0x40100800..080E) via QEMU's exact prime_b2y_ee5x5() */
+            wr_be16(bank_4010, 0x0800u, 0x8003u);
+            if (plen == 12u) {
+                mem_copy(bank_4010 + 0x0802u, k10_buf + poff, 12u);
+            } else {
+                /* Stock Pentax K10D FIR [352, -52, 0, -36, 0, 0] << 2 */
+                wr_be16(bank_4010, 0x0802u, 0x0580u);
+                wr_be16(bank_4010, 0x0804u, 0x0330u);
+                wr_be16(bank_4010, 0x0806u, 0x0000u);
+                wr_be16(bank_4010, 0x0808u, 0x0370u);
+                wr_be16(bank_4010, 0x080au, 0x0000u);
+                wr_be16(bank_4010, 0x080cu, 0x0000u);
+            }
+            wr_be16(bank_4010, 0x080eu, p0 ? p0 : 0x0110u);
+            wr_4010[0x3000u] = 0u;
+            wr_4010[0x4000u] = 0u;
+            wr_4010[0x5000u] = 0u;
+            PrimeB2y ee_p;
+            prime_b2y_from_regs(&ee_p, bank_4010, wr_4010, 0x0007u);
+            prime_b2y_ee5x5(&ee_p, plane_y, w, h, w, rgba_buf);
+            break;
+        }
         case K10_OP_DCT400A: {
             if (plen != 580u) return -9;
             const uint8_t *pay = k10_buf + poff;

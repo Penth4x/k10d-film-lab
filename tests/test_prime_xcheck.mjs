@@ -16,7 +16,7 @@ if (!nativeBin || !wasmPath) {
 
 const nativeLine = execFileSync(nativeBin, { encoding: "utf8" }).trim();
 const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath));
-const parts = [4, 0, 1, 2, 3];
+const parts = [4, 0, 1, 2, 3, 5];
 const wasmLine = parts.map((p) => `${p}:${(instance.exports.run(7, p) >>> 0).toString(16).padStart(8, "0")}`).join(" ");
 
 if (nativeLine !== wasmLine) {

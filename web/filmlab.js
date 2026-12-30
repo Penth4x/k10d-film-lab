@@ -8,6 +8,9 @@
   const K10_HDR_OB_PEDESTAL     = 1 << 0;
   const K10_HDR_GMACTL_SHARED   = 1 << 1;
   const K10_HDR_HN_B000         = 1 << 2;
+  const K10_HDR_MCAS_EN         = 1 << 3;
+  const K10_OP_YNR              = 1;
+  const K10_OP_EE               = 2;
   const K10_OP_DCT400A          = 4;
   const K10_OP_RESCON_CHROMA    = 5;
   const K10_OP_GRAIN            = 8;
@@ -92,6 +95,7 @@
   /* ---- Multi-Instance Module Definitions (100% Real K10D Hardware + Firmware Kernels) ---- */
   const MOD_META = {
     haze:  { name: "haze removal",          tag: "DEHAZE", group: "base" },
+    sharp: { name: "sharpen & denoise",     tag: "B2Y",    group: "base" },
     cbrgb: { name: "color balance rgb",     tag: "B2Y+RESCON", group: "tone" },
     film:  { name: "film emulation",        tag: "KAN HW", group: "tone" },
     paper: { name: "tone & darkroom paper", tag: "RESCON", group: "tone" },
@@ -102,6 +106,7 @@
 
   function defaultParams(type) {
     if (type === "haze")  return { strength: 0, distance: 60 };
+    if (type === "sharp") return { ee: 0, ynr: 0 };
     if (type === "cbrgb") return { vib: 0, chr: 0, sat: 0, bril: 0, shad: 0, mid: 0, high: 0, tint: 0 };
     if (type === "film")  return { presetId: "k10d_natural", engine: "hw", monoLock: false, bwFilter: 0 };
     if (type === "paper") return { paper: "none", resconC: 0 };
@@ -124,6 +129,7 @@
   function initDefaultStack() {
     pipeInstances = [
       createInstance("haze",  { on: false, collapsed: true }),
+      createInstance("sharp", { on: false, collapsed: true }),
       createInstance("cbrgb", { on: false, collapsed: false }),
       createInstance("film",  { on: false, collapsed: true, p: { presetId: "k10d_natural", engine: "hw", monoLock: false, bwFilter: 0 } }),
       createInstance("paper", { on: false, collapsed: true }),
@@ -639,7 +645,7 @@
     } else {
       let m1Float = b2ySrc.m1_q8.map((v) => v / 256.0);
       for (const inst of cbInsts) {
-        const satMult = Math.max(0.0, (1.0 + (inst.p.chr || 0) / 100.0) * (1.0 + (inst.p.sat || 0) / 100.0) * (1.0 + (inst.p.vib || 0) * 0.65 / 100.0));
+        const satMult = Math.max(0.0, (1.0 + (inst.p.chr || 0) / 100.0) * (1.0 + (inst.p.sat || 0) / 100.0));
         if (Math.abs(satMult - 1.0) > 0.005) m1Float = mat3Mul(satMat3(satMult), m1Float);
       }
       for (let k = 0; k < 9; k++) {
@@ -648,16 +654,30 @@
       }
     }
 
-    // M2 (0x40100B02): BT.601 / monochrome RGB->YCbCr matrix
+    // M2 (0x40100B02 & 0x40100500): BT.601 / monochrome RGB->YCbCr matrix
     const m2Src = b2ySrc.m2_q8;
     for (let k = 0; k < 9; k++) {
       b2yDv.setUint16(bo, m2Src[k] & 0x01ff, false); bo += 2;
     }
 
-    // Reserved 216-byte MCAS region (identity; QEMU/WASM color sits in B2Y CCM + Dual-RESCON)
+    // 12-Sector MCAS (0x40100560..6DF, silicon Body #1+#2 verified): skin-protected vibrance!
+    // Sectors 3-5 cover red/orange/yellow skin tones (0 deg = +Cb blue, 90 deg = +Cr red, 120-150 deg = orange/skin)
+    const sectorWeights = [1.0, 1.0, 0.9, 0.55, 0.35, 0.40, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0];
+    const baseMcas = b2ySrc.mcas_q10 || ((!burstUsesKan4 && burstPreset) ? burstPreset.mcas_q10 : null);
+    let mcasActive = !isBaseline && (Boolean(baseMcas) || cbInsts.some((x) => (x.p.vib || 0) !== 0));
     for (let s = 0; s < 12; s++) {
+      let M = baseMcas ? baseMcas[s].map((v) => v / 1024.0) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+      if (!isBaseline) {
+        for (const inst of cbInsts) {
+          const vib = inst.p.vib || 0;
+          if (vib) {
+            const mult = Math.max(0.2, 1.0 + (vib / 100.0) * sectorWeights[s]);
+            M = mat3Mul(satMat3(mult), M);
+          }
+        }
+      }
       for (let k = 0; k < 9; k++) {
-        const q10 = (k === 0 || k === 4 || k === 8) ? 1024 : 0;
+        const q10 = Math.max(-8188, Math.min(8188, Math.round(M[k] * 1024.0)));
         b2yDv.setUint16(bo, q10 & 0x3ffc, false); bo += 2;
       }
     }
@@ -738,6 +758,17 @@
             ops.push({ opcode: K10_OP_DEHAZE, flags: 0, p0: inst.p.strength, p1: inst.p.distance || 60, p2: 0, payload: null });
             trace.push(`Dehaze(${inst.p.strength}%)`);
           }
+        } else if (inst.type === "sharp") {
+          if (inst.p.ynr > 0) {
+            ops.push({ opcode: K10_OP_YNR, flags: 0, p0: 0x7000 | (inst.p.ynr & 0x7f), p1: 0, p2: 0, payload: null });
+            trace.push(`YNR(${inst.p.ynr})`);
+          }
+          if (inst.p.ee > 0) {
+            const g = Math.max(1, Math.min(16, inst.p.ee | 0));
+            const r080e = 0x0100 | g;
+            ops.push({ opcode: K10_OP_EE, flags: 0, p0: r080e, p1: 0, p2: 0, payload: null });
+            trace.push(`EE5x5(${g}/16)`);
+          }
         } else if (inst.type === "dct") {
           if (inst.p.dctY || inst.p.dctC) {
             const fl = (inst.p.dctY ? 1 : 0) | (inst.p.dctC ? 2 : 0);
@@ -785,6 +816,7 @@
     let hdrFlags = K10_HDR_GMACTL_SHARED;
     if (useOb) hdrFlags |= K10_HDR_OB_PEDESTAL;
     if (hnEn) hdrFlags |= K10_HDR_HN_B000;
+    if (mcasActive) hdrFlags |= K10_HDR_MCAS_EN;
 
     out[0] = 0x4b; out[1] = 0x31; out[2] = 0x30; out[3] = 0x46; // "K10F"
     dv.setUint16(4, 3, false);                // version 3 (bytecode op-list)
@@ -973,6 +1005,8 @@
     if (key === "vib" || key === "chr" || key === "sat" || key === "bril") return `${v > 0 ? "+" : ""}${v}%`;
     if (key === "strength" || key === "distance") return `${v}%`;
     if (key === "shad" || key === "mid" || key === "high" || key === "tint") return `${v > 0 ? "+" : ""}${v}`;
+    if (key === "ee") return v ? `+${v}` : "off";
+    if (key === "ynr") return v ? `${v}` : "off";
     if (key === "resconC") return v ? `L${v}` : "off";
     return String(v);
   }
@@ -983,6 +1017,12 @@
       return (
         makeBauhausHTML(inst, "strength", "strength", 0, 100, p.strength || 0, (v) => formatInstVal("haze", "strength", v), 0) +
         makeBauhausHTML(inst, "distance", "distance", 10, 100, p.distance || 60, (v) => formatInstVal("haze", "distance", v), 60)
+      );
+    }
+    if (inst.type === "sharp") {
+      return (
+        makeBauhausHTML(inst, "ee", "5x5 edge sharpen", 0, 16, p.ee || 0, (v) => formatInstVal("sharp", "ee", v), 0) +
+        makeBauhausHTML(inst, "ynr", "luma denoise (YNR)", 0, 127, p.ynr || 0, (v) => formatInstVal("sharp", "ynr", v), 0)
       );
     }
     if (inst.type === "cbrgb") {
@@ -1125,6 +1165,7 @@
           inst.on = !inst.on;
           if (inst.on) {
             if (inst.type === "haze"  && inst.p.strength === 0) inst.p.strength = 35;
+            if (inst.type === "sharp" && inst.p.ee === 0 && inst.p.ynr === 0) inst.p.ee = 8;
             if (inst.type === "grain" && inst.p.amt === 0) inst.p.amt = 14;
             if (inst.type === "lens"  && inst.p.vig === 0 && !(inst.p.desq | 0) && !inst.p.quartz) inst.p.vig = 90;
             inst.collapsed = false;

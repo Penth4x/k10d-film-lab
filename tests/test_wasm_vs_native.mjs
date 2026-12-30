@@ -65,7 +65,15 @@ function makeFullTestK10() {
   // M2 (0x40100B02)
   const m2 = [77, 150, 29, -43, -85, 128, 128, -107, -21];
   for (const v of m2) { bdv.setUint16(bo, v & 0x01ff, false); bo += 2; }
-  bo += 216; // MCAS unused
+  // 12-sector MCAS (0x40100560..06DF): test non-identity skin-protected vibrance across sectors!
+  for (let s = 0; s < 12; s++) {
+    const off = (s === 4 || s === 5) ? -32 : -96;
+    const diag = 1024 - 2 * off;
+    for (let k = 0; k < 9; k++) {
+      const v = (k % 4 === 0) ? diag : off;
+      bdv.setUint16(bo, v & 0x3ffc, false); bo += 2;
+    }
+  }
   // 0x4010B000 linear Filmic highlight rolloff gain (0x80 = 1.0x)
   for (let i = 0; i < 4096; i++) {
     const g = i < 2800 ? 128 : Math.max(96, Math.round(128 - ((i - 2800) / 1295) * 28));
@@ -105,6 +113,8 @@ function makeFullTestK10() {
   }
 
   const ops = [
+    { op: 1,  fl: 0, p0: 0x7030, p1: 0, p2: 0, pay: null }, // YNR (0x40100700)
+    { op: 2,  fl: 0, p0: 0x010c, p1: 0, p2: 0, pay: null }, // 5x5 EE (0x40100800..080E)
     { op: 12, fl: 0, p0: 0,  p1: 0,  p2: 0, pay: null },   // UP444
     { op: 13, fl: 0, p0: 0,  p1: 0,  p2: 0, pay: yc2rgb }, // 444_MAT
     { op: 15, fl: 0, p0: 0,  p1: 0,  p2: 0, pay: boost },  // BOOST_444
@@ -129,7 +139,7 @@ function makeFullTestK10() {
   const dv = new DataView(out.buffer);
   out.set([0x4b, 0x31, 0x30, 0x46], 0); // "K10F"
   dv.setUint16(4, 3, false);            // v3
-  dv.setUint16(6, 0x0006, false);       // GMACTL_SHARED | HN_B000
+  dv.setUint16(6, 0x000e, false);       // GMACTL_SHARED | HN_B000 | MCAS_EN
   dv.setUint16(8, 380, false);          // wb_r
   dv.setUint16(10, 424, false);         // wb_b
   dv.setUint16(12, 256, false);         // exposure_q8

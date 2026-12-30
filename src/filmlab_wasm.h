@@ -20,8 +20,11 @@
 #define K10_HDR_OB_PEDESTAL        (1u << 0)
 #define K10_HDR_GMACTL_SHARED      (1u << 1)
 #define K10_HDR_HN_B000            (1u << 2)
+#define K10_HDR_MCAS_EN            (1u << 3)
 
 /* K10F v3 ordered post-B2Y stage opcodes (real K10D camera ops only) */
+#define K10_OP_YNR                 1u
+#define K10_OP_EE                  2u
 #define K10_OP_DCT400A             4u
 #define K10_OP_RESCON_CHROMA       5u
 #define K10_OP_GRAIN               8u
