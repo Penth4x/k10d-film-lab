@@ -39,9 +39,9 @@ CI verifies on every push:
 
 ## License
 
-MIT License (see [LICENSE](LICENSE)).
+MIT License end-to-end (see [LICENSE](LICENSE)).
 
-Third-party components retain their own licenses:
-- `third_party/qemu` (`Penth4x/qemu`, `frn-publish`; `hw/frn/prime/prime_kernels.{h,c}`): GNU Lesser General Public License v2.0 or later (`LGPL-2.0-or-later`; QEMU repository overall GPL-2.0)
-- `third_party/k10d-firmware-c` (`Penth4x/k10d-firmware-c`, `custom/lvgl-lua-poc`): MIT License
+Third-party components compiled into Film Lab are all MIT-licensed:
+- `third_party/qemu` (`Penth4x/qemu`, `frn-publish`; `hw/frn/prime/`): MIT License (see `third_party/qemu/hw/frn/prime/LICENSE`; the rest of the QEMU repository outside `hw/frn/prime/` retains its own GPL-2.0 license and is not compiled into Film Lab)
+- `third_party/k10d-firmware-c` (`Penth4x/k10d-firmware-c`, `custom/lvgl-lua-poc`; `custom/k10d_fx_kernels.{h,c}`): MIT License
 - `web/presets_t3mujinpack.json` (fitted from `t3mujinpack` HaldCLUTs, Copyright (c) 2017 Joao Almeida): MIT License

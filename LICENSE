@@ -25,12 +25,13 @@ SOFTWARE.
 Third-Party Components and Licenses:
 
 - third_party/qemu (Penth4x/qemu, branch frn-publish):
-  Hardware Milbeaut M-4 PRIME ISP model kernels (hw/frn/prime/prime_kernels.{h,c}).
-  Licensed under the GNU Lesser General Public License v2.0 or later (LGPL-2.0-or-later;
-  QEMU repository overall GPL-2.0, see third_party/qemu/LICENSE).
+  Hardware Milbeaut M-4 PRIME ISP model kernels (hw/frn/prime/).
+  Licensed under the MIT License (see third_party/qemu/hw/frn/prime/LICENSE).
+  The rest of the QEMU repository outside hw/frn/prime/ retains its own GPL-2.0
+  license (see third_party/qemu/LICENSE) and is not compiled into Film Lab.
 
 - third_party/k10d-firmware-c (Penth4x/k10d-firmware-c, branch custom/lvgl-lua-poc):
-  On-camera software FX kernels (custom/k10d_fx_kernels.c).
+  On-camera software FX kernels (custom/k10d_fx_kernels.{h,c}).
   Licensed under the MIT License (see third_party/k10d-firmware-c/LICENSE).
 
 - web/presets_t3mujinpack.json:
