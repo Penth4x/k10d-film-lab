@@ -1803,8 +1803,15 @@
       if (!window.isSecureContext) {
         return { ok: false, reason: "USB camera link requires HTTPS (or localhost)." };
       }
-      if (navigator.serial) return { ok: true, mode: "WebSerial" };
-      if (navigator.usb) return { ok: true, mode: "WebUSB" };
+      const ua = (typeof navigator !== "undefined" && navigator.userAgent) ? navigator.userAgent : "";
+      const isAndroid = /\bAndroid\b/i.test(ua);
+      const hasSerial = !!(navigator && navigator.serial);
+      const hasUsb = !!(navigator && navigator.usb);
+      // On Android Chrome, navigator.serial is exposed for Bluetooth RFCOMM only (not wired USB CDC),
+      // so Android must prefer WebUSB whenever navigator.usb is available.
+      if (isAndroid && hasUsb) return { ok: true, mode: "WebUSB", altMode: hasSerial ? "WebSerial" : null };
+      if (hasSerial) return { ok: true, mode: "WebSerial", altMode: hasUsb ? "WebUSB" : null };
+      if (hasUsb) return { ok: true, mode: "WebUSB", altMode: null };
       return {
         ok: false,
         reason: "This browser has neither WebSerial (desktop Chromium / Firefox 151+) nor WebUSB (Android Chromium). Safari and iOS do not support USB camera connections.",
@@ -1840,16 +1847,23 @@
       try { if (r) { await r.cancel(); r.releaseLock(); } } catch (_) {}
       try { if (w) { w.releaseLock(); } } catch (_) {}
       try { if (p) { await p.close(); } } catch (_) {}
-      try { if (u && u.opened) { try { await u.releaseInterface(K10D_USB_IF_DATA); } catch (_) {} await u.close(); } } catch (_) {}
+      try {
+        if (u && u.opened) {
+          try { await u.releaseInterface(K10D_USB_IF_DATA); } catch (_) {}
+          try { await u.releaseInterface(K10D_USB_IF_COMM); } catch (_) {}
+          await u.close();
+        }
+      } catch (_) {}
     }
 
-    async connect() {
+    async connect(preferredMode = null) {
       const sup = K10DLink.detectSupport();
       if (!sup.ok) throw new Error(sup.reason);
       await this.disconnect();
       this.chunks = []; this.headOff = 0; this.queued = 0;
 
-      if (navigator.serial) {
+      const useMode = preferredMode || sup.mode;
+      if (useMode === "WebSerial" && navigator.serial) {
         const port = await navigator.serial.requestPort({
           filters: [{ usbVendorId: K10D_VID, usbProductId: K10D_PID }],
         });

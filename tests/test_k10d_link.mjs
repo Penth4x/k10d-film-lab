@@ -42,11 +42,16 @@ function loadClass(env) {
   assert.equal(K2.detectSupport().ok, false);
   assert.match(K2.detectSupport().reason, /WebSerial.*WebUSB/i);
 
-  const K3 = loadClass({ window: { isSecureContext: true }, navigator: { serial: {}, usb: {} } });
+  const K3 = loadClass({ window: { isSecureContext: true }, navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140", serial: {}, usb: {} } });
   assert.equal(K3.detectSupport().mode, "WebSerial");
 
-  const K4 = loadClass({ window: { isSecureContext: true }, navigator: { usb: {} } });
+  const K4 = loadClass({ window: { isSecureContext: true }, navigator: { userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/140", usb: {} } });
   assert.equal(K4.detectSupport().mode, "WebUSB");
+
+  // Android Chrome exposes navigator.serial for Bluetooth RFCOMM only — must still pick WebUSB for wired K10D!
+  const K5 = loadClass({ window: { isSecureContext: true }, navigator: { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36", serial: {}, usb: {} } });
+  assert.equal(K5.detectSupport().mode, "WebUSB");
+  assert.equal(K5.detectSupport().altMode, "WebSerial");
 }
 
 function makeSimCamera() {
