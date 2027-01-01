@@ -1253,6 +1253,10 @@
 
     host.addEventListener("input", (e) => {
       const el = e.target;
+      if (el && el.dataset && el.dataset.touchGuard === "1") {
+        if (el.dataset.origVal !== undefined) el.value = el.dataset.origVal;
+        return;
+      }
       if (!el.dataset.inst || !el.dataset.key) return;
       const uid = parseInt(el.dataset.inst, 10);
       const inst = pipeInstances.find((x) => x.uid === uid);
@@ -1306,6 +1310,12 @@
     const stg = preset.stages || {};
     filmicPower = (preset.id === "k10d_natural");
     syncFilmicPowerUI();
+    const filmicCard = $("pwrFilmic") && $("pwrFilmic").closest(".dt-mod");
+    if (filmicCard && !filmicPower) {
+      filmicCard.classList.add("collapsed");
+      const ch = filmicCard.querySelector(".chev");
+      if (ch) ch.textContent = "▸";
+    }
 
     const pf = getPrimaryFilmInst();
     if (pf) {
@@ -2868,7 +2878,19 @@
     };
     box.addEventListener("pointermove", (e) => {
       if (hDrag) {
-        const dx = e.clientX - hDrag.x0;
+        const dx = e.clientX - hDrag.x0, dy = e.clientY - hDrag.y0;
+        if (!hDrag.active) {
+          if (hDrag.touch) {
+            if (Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx)) { hDrag = null; box.classList.remove("dragging"); return; }
+            if (Math.abs(dx) <= 10 || Math.abs(dx) <= Math.abs(dy) * 1.4) return;
+            hDrag.active = true;
+            box.classList.add("dragging");
+            try { box.setPointerCapture(e.pointerId); } catch (_) {}
+          } else {
+            if (Math.hypot(dx, dy) < 3) return;
+            hDrag.active = true;
+          }
+        }
         if (hDrag.zone === "black") {
           $("slFilmicBlack").value = String(Math.max(-120, Math.min(-20, Math.round(hDrag.v0 + dx * 0.35))));
           if (!filmicPower) { filmicPower = true; syncFilmicPowerUI(); }
@@ -2889,9 +2911,10 @@
     });
     box.addEventListener("pointerdown", (e) => {
       const z = getHistZone(e); histHoverZone = z;
+      const isTouch = e.pointerType === "touch";
       const v0 = z === "black" ? parseInt($("slFilmicBlack").value, 10) : (z === "white" ? parseInt($("slFilmicWhite").value, 10) : parseInt($("slExp").value, 10));
-      hDrag = { zone: z, x0: e.clientX, v0 };
-      box.classList.add("dragging"); box.setPointerCapture(e.pointerId);
+      hDrag = { zone: z, touch: isTouch, active: false, x0: e.clientX, y0: e.clientY, v0 };
+      if (!isTouch) { box.classList.add("dragging"); try { box.setPointerCapture(e.pointerId); } catch (_) {} }
       updateHistHint(z); drawHistogram();
     });
     box.addEventListener("pointerup", () => { hDrag = null; box.classList.remove("dragging"); });
@@ -2915,6 +2938,17 @@
     fc.addEventListener("pointermove", (e) => {
       if (fDrag) {
         const dx = e.clientX - fDrag.x0, dy = e.clientY - fDrag.y0;
+        if (!fDrag.active) {
+          if (fDrag.touch) {
+            if (Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx)) { fDrag = null; return; }
+            if (Math.abs(dx) <= 10 || Math.abs(dx) <= Math.abs(dy) * 1.4) return;
+            fDrag.active = true;
+            try { fc.setPointerCapture(e.pointerId); } catch (_) {}
+          } else {
+            if (Math.hypot(dx, dy) < 3) return;
+            fDrag.active = true;
+          }
+        }
         if (!filmicPower) { filmicPower = true; syncFilmicPowerUI(); }
         if (fDrag.zone === "black") $("slFilmicBlack").value = String(Math.max(-120, Math.min(-20, Math.round(fDrag.b0 + dx * 0.35))));
         else if (fDrag.zone === "white") $("slFilmicWhite").value = String(Math.max(10, Math.min(80, Math.round(fDrag.w0 - dx * 0.28))));
@@ -2929,13 +2963,97 @@
     });
     fc.addEventListener("pointerdown", (e) => {
       const z = getFZone(e); filmicHoverZone = z;
-      fDrag = { zone: z, x0: e.clientX, y0: e.clientY, b0: parseInt($("slFilmicBlack").value, 10), w0: parseInt($("slFilmicWhite").value, 10), c0: parseInt($("slFilmicContrast").value, 10), bal0: parseInt($("slFilmicBal").value, 10) };
-      fc.setPointerCapture(e.pointerId); redrawF();
+      const isTouch = e.pointerType === "touch";
+      fDrag = { zone: z, touch: isTouch, active: false, x0: e.clientX, y0: e.clientY, b0: parseInt($("slFilmicBlack").value, 10), w0: parseInt($("slFilmicWhite").value, 10), c0: parseInt($("slFilmicContrast").value, 10), bal0: parseInt($("slFilmicBal").value, 10) };
+      if (!isTouch) { try { fc.setPointerCapture(e.pointerId); } catch (_) {} }
+      redrawF();
     });
     fc.addEventListener("pointerup", () => { fDrag = null; });
     fc.addEventListener("pointercancel", () => { fDrag = null; });
     fc.addEventListener("pointerleave", () => { if (!fDrag) { filmicHoverZone = null; redrawF(); } });
     fc.addEventListener("dblclick", () => { $("btnFilmicAuto").click(); });
+
+    /* Guard all .bauhaus range sliders inside #modStack against accidental activation during vertical touch scrolling */
+    const modStack = $("modStack");
+    let tSl = null;
+    const guardTimers = new WeakMap();
+    const clearTouchGuard = (inp) => {
+      const tm = guardTimers.get(inp);
+      if (tm) { clearTimeout(tm); guardTimers.delete(inp); }
+      delete inp.dataset.touchGuard;
+      delete inp.dataset.origVal;
+    };
+    const swallowGuardedEvent = (e) => {
+      const el = e.target;
+      if (el && el.dataset && el.dataset.touchGuard === "1") {
+        if (el.dataset.origVal !== undefined) el.value = el.dataset.origVal;
+        e.stopImmediatePropagation();
+      }
+    };
+    modStack.addEventListener("input", swallowGuardedEvent, true);
+    modStack.addEventListener("change", swallowGuardedEvent, true);
+    const setRangeFromClientX = (inp, clientX) => {
+      const r = inp.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+      const mn = parseFloat(inp.min), mx = parseFloat(inp.max), st = parseFloat(inp.step) || 1;
+      const raw = mn + frac * (mx - mn);
+      const val = Math.max(mn, Math.min(mx, Math.round((raw - mn) / st) * st + mn));
+      if (String(val) !== inp.value) {
+        inp.value = String(val);
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    };
+    modStack.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "touch") return;
+      const inp = e.target && e.target.tagName === "INPUT" && e.target.type === "range" ? e.target : null;
+      if (!inp || !inp.closest(".bauhaus")) return;
+      const prevTimer = guardTimers.get(inp);
+      if (prevTimer) { clearTimeout(prevTimer); guardTimers.delete(inp); }
+      const origVal = inp.dataset.touchGuard === "1" && inp.dataset.origVal !== undefined ? inp.dataset.origVal : inp.value;
+      inp.dataset.touchGuard = "1";
+      inp.dataset.origVal = origVal;
+      tSl = { inp, id: e.pointerId, origVal, x0: e.clientX, y0: e.clientY, locked: false, scrolled: false };
+    }, true);
+    document.addEventListener("pointermove", (e) => {
+      if (!tSl || e.pointerId !== tSl.id) return;
+      const dx = e.clientX - tSl.x0, dy = e.clientY - tSl.y0;
+      if (tSl.scrolled) { tSl.inp.value = tSl.origVal; return; }
+      if (!tSl.locked) {
+        if (Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx)) {
+          tSl.scrolled = true;
+          tSl.inp.value = tSl.origVal;
+          return;
+        }
+        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          tSl.locked = true;
+          clearTouchGuard(tSl.inp);
+          try { tSl.inp.setPointerCapture(e.pointerId); } catch (_) {}
+          setRangeFromClientX(tSl.inp, e.clientX);
+        }
+        return;
+      }
+      setRangeFromClientX(tSl.inp, e.clientX);
+    }, { passive: true });
+    document.addEventListener("touchmove", (e) => {
+      if (tSl && tSl.locked) e.preventDefault();
+    }, { passive: false });
+    const endTouchSlider = (e) => {
+      if (!tSl || (e.pointerId !== undefined && e.pointerId !== tSl.id)) return;
+      const { inp, origVal, locked } = tSl;
+      tSl = null;
+      if (!locked) {
+        inp.value = origVal;
+        const tm = setTimeout(() => {
+          inp.value = origVal;
+          clearTouchGuard(inp);
+        }, 160);
+        guardTimers.set(inp, tm);
+      } else {
+        clearTouchGuard(inp);
+      }
+    };
+    document.addEventListener("pointerup", endTouchSlider, true);
+    document.addEventListener("pointercancel", endTouchSlider, true);
   }
 
   function wireFixedModules() {
@@ -2951,6 +3069,14 @@
     $("pwrFilmic").addEventListener("click", (e) => {
       e.stopPropagation();
       filmicPower = !filmicPower;
+      if (filmicPower) {
+        const card = $("pwrFilmic").closest(".dt-mod");
+        if (card && card.classList.contains("collapsed")) {
+          card.classList.remove("collapsed");
+          const ch = card.querySelector(".chev");
+          if (ch) ch.textContent = "▾";
+        }
+      }
       syncFilmicPowerUI();
       renderPipeline(false);
     });
@@ -3056,7 +3182,12 @@
       "slFilmicWhite", "slFilmicBlack", "slFilmicContrast", "slFilmicLat", "slFilmicBal", "slFilmicDesat",
     ];
     for (const id of fixedIds) {
-      $(id).addEventListener("input", () => {
+      $(id).addEventListener("input", (e) => {
+        const el = e.target;
+        if (el && el.dataset && el.dataset.touchGuard === "1") {
+          if (el.dataset.origVal !== undefined) el.value = el.dataset.origVal;
+          return;
+        }
         if (id.startsWith("slFilmic")) {
           if (!filmicPower) { filmicPower = true; syncFilmicPowerUI(); }
         }

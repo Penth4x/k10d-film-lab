@@ -1,5 +1,5 @@
 /* K10D Film Lab PWA Service Worker — network-first with offline field fallback */
-const CACHE = "k10d-filmlab-v1";
+const CACHE = "k10d-filmlab-v2";
 
 self.addEventListener("install", () => { self.skipWaiting(); });
 self.addEventListener("activate", (e) => {
